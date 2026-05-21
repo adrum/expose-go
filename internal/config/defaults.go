@@ -23,8 +23,10 @@ func Default() Config {
 		MaxLoggedRequests: 100,
 		MemoryLimit:       "128M",
 		SkipBodyLog: SkipBodyLog{
-			Extension: []string{".js.map", ".css.map"},
-			Size:      "1MB",
+			Status:      []string{},
+			ContentType: []string{},
+			Extension:   []string{".js.map", ".css.map"},
+			Size:        "1MB",
 		},
 		PlatformURL: "https://expose.dev",
 		RequestPlugins: []PluginRef{
