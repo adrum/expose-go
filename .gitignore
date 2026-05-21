@@ -1,0 +1,24 @@
+# Go build artifacts
+/bin/
+/dist/
+*.exe
+*.test
+*.prof
+
+# Go workspace
+go.work
+go.work.sum
+
+# Editors
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Coverage
+coverage.out
+coverage.html
+
+# Local env
+.env
+.env.local
