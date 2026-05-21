@@ -1,10 +1,10 @@
 // Package server implements the expose-server tunnel surface.
 //
-// At this stage only the control-channel route (GET /expose/control with the
-// X-Expose-Control: enabled header) is wired up, and only the
-// authenticate → authenticated handshake is implemented. The proxy WS
-// handshake, public-traffic data path, and TCP port sharing are tracked in
-// docs/protocol.md but not yet built.
+// At this stage the control-channel handshake (authenticate +
+// registerProxy), the in-memory registry, and the public-traffic catch-all
+// are implemented. TCP port sharing, custom-domain ownership checks, and
+// auth-token validation are still TODO; see docs/protocol.md for the full
+// surface.
 package server
 
 import (
@@ -13,6 +13,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 
@@ -24,17 +25,20 @@ import (
 
 // ControlOptions configures the control endpoint.
 type ControlOptions struct {
-	// Hostname is the public hostname clients land on. It is sent back to
-	// clients as server_host when they do not request a custom domain.
+	// Hostname is the public hostname clients land on. Used as the
+	// server_host field in the authenticated reply when the client does not
+	// request a custom domain.
 	Hostname string
 
 	// WelcomeMessage is sent in the authenticated event's message field.
-	// Empty string is allowed.
 	WelcomeMessage string
 
 	// AllowedOrigins is passed through to coder/websocket's AcceptOptions.
 	// nil/empty means same-origin only.
 	AllowedOrigins []string
+
+	// Registry is the shared in-memory registry. Required.
+	Registry *Registry
 
 	// Logger receives diagnostic messages. nil disables logging.
 	Logger *log.Logger
@@ -48,10 +52,13 @@ func (o *ControlOptions) logf(format string, args ...any) {
 }
 
 // ControlHandler returns an http.Handler that serves GET /expose/control.
-// It rejects requests missing the X-Expose-Control: enabled header with a
-// 404 so the route can coexist with the public-traffic catch-all (see
+// Requests without the X-Expose-Control: enabled header return 404 so the
+// route can coexist with the public-traffic catch-all (see
 // docs/protocol.md §2).
 func ControlHandler(opts ControlOptions) http.Handler {
+	if opts.Registry == nil {
+		panic("server: ControlHandler requires a non-nil Registry")
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Expose-Control") != "enabled" {
 			http.NotFound(w, r)
@@ -64,46 +71,46 @@ func ControlHandler(opts ControlOptions) http.Handler {
 			opts.logf("control: websocket accept: %v", err)
 			return
 		}
-		// coder/websocket's Conn.Close is idempotent; we always close at the end.
 		defer ws.Close(websocket.StatusInternalError, "handler exiting")
 
 		conn := protocol.NewConn(wstransport.Wrap(ws))
-		ctx := r.Context()
-		if err := HandleControl(ctx, conn, opts); err != nil {
+		if err := HandleControl(r.Context(), conn, opts); err != nil {
 			opts.logf("control: %v", err)
 		}
 	})
 }
 
-// HandleControl runs the server side of the control-channel state machine on
-// an established protocol.Conn. It is exported separately from the HTTP
-// handler so tests can drive it with an in-memory transport.
-//
-// Current scope: read the initial authenticate event and reply with
-// authenticated (or authenticationFailed for unsupported tunnel types).
-// Subsequent steady-state behavior (createProxy, etc.) is not yet implemented.
+// HandleControl runs the server side of the control-channel state machine
+// on an established protocol.Conn. Exposed for tests that drive it with an
+// in-memory transport.
 func HandleControl(ctx context.Context, conn *protocol.Conn, opts ControlOptions) error {
 	env, err := conn.ReadEvent(ctx)
 	if err != nil {
 		return fmt.Errorf("read first event: %w", err)
 	}
-	if env.Event != protocol.EventAuthenticate {
-		// Mirror the PHP server's behavior: anything other than authenticate
-		// first gets a fatal authenticationFailed and the connection closes.
-		_ = conn.SendEvent(ctx, protocol.EventAuthenticationFailed, protocol.Message{
-			Message: fmt.Sprintf("expected first event %q, got %q", protocol.EventAuthenticate, env.Event),
-		})
-		return fmt.Errorf("unexpected first event %q", env.Event)
+	switch env.Event {
+	case protocol.EventAuthenticate:
+		return runAuthenticatedSession(ctx, conn, env, opts)
+	case protocol.EventRegisterProxy:
+		return runProxyConnection(ctx, conn, env, opts)
+	case protocol.EventRegisterTCPProxy:
+		return fail(ctx, conn, "TCP port sharing is not yet implemented by this server")
+	default:
+		return fail(ctx, conn, fmt.Sprintf("unexpected first event %q", env.Event))
 	}
+}
 
-	// authenticate dispatches by type. Peek at type first.
+// runAuthenticatedSession handles a control connection from the moment the
+// client sends authenticate until it disconnects. After replying with
+// authenticated it registers the site and blocks reading events; the
+// connection lives for the duration of the tunnel.
+func runAuthenticatedSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions) error {
 	var probe struct {
 		Type string `json:"type"`
 	}
 	if err := protocol.DecodeAs(env, &probe); err != nil {
 		return fmt.Errorf("decode authenticate.type: %w", err)
 	}
-
 	clientID, err := newClientID()
 	if err != nil {
 		return fmt.Errorf("generate client id: %w", err)
@@ -112,16 +119,15 @@ func HandleControl(ctx context.Context, conn *protocol.Conn, opts ControlOptions
 
 	switch probe.Type {
 	case protocol.TunnelHTTP:
-		return handleHTTPAuthenticate(ctx, conn, env, opts, clientID)
+		return runHTTPSession(ctx, conn, env, opts, clientID)
 	case protocol.TunnelTCP:
-		// TCP port sharing is not yet implemented; refuse cleanly.
 		return fail(ctx, conn, "TCP port sharing is not yet implemented by this server")
 	default:
 		return fail(ctx, conn, fmt.Sprintf("unsupported tunnel type %q", probe.Type))
 	}
 }
 
-func handleHTTPAuthenticate(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions, clientID string) error {
+func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions, clientID string) error {
 	var req protocol.AuthenticateHTTP
 	if err := protocol.DecodeAs(env, &req); err != nil {
 		return fmt.Errorf("decode authenticate(http): %w", err)
@@ -140,6 +146,24 @@ func handleHTTPAuthenticate(ctx context.Context, conn *protocol.Conn, env protoc
 		subdomain = s
 	}
 
+	site := &Site{
+		Subdomain:  subdomain,
+		Host:       req.Host,
+		ServerHost: serverHost,
+		ClientID:   clientID,
+		Control:    conn,
+	}
+	if err := opts.Registry.AddSite(site); err != nil {
+		if errors.Is(err, ErrSubdomainTaken) {
+			_ = conn.SendEvent(ctx, protocol.EventSubdomainTaken, protocol.Message{
+				Message: fmt.Sprintf("subdomain %q is already in use", subdomain),
+			})
+			return err
+		}
+		return err
+	}
+	defer opts.Registry.RemoveSite(subdomain, clientID)
+
 	reply := protocol.Authenticated{
 		Message:    opts.WelcomeMessage,
 		Subdomain:  subdomain,
@@ -150,16 +174,96 @@ func handleHTTPAuthenticate(ctx context.Context, conn *protocol.Conn, env protoc
 	if err := conn.SendEvent(ctx, protocol.EventAuthenticated, reply); err != nil {
 		return fmt.Errorf("send authenticated: %w", err)
 	}
-	return nil
+	opts.logf("control: session up subdomain=%q client_id=%s", subdomain, clientID)
+
+	// Steady state: there are currently no client→server steady-state events
+	// (pong is vestigial; see protocol.md §12). Block reading until the
+	// client disconnects; unexpected events are logged and ignored.
+	for {
+		evt, err := conn.ReadEvent(ctx)
+		if err != nil {
+			if isExpectedCloseErr(err) {
+				return nil
+			}
+			return fmt.Errorf("steady-state read: %w", err)
+		}
+		opts.logf("control: ignoring unexpected steady-state event %q", evt.Event)
+	}
 }
 
-// fail sends authenticationFailed with the given message and returns a
-// matching error for the caller to log.
+// runProxyConnection handles a control connection whose first event is
+// registerProxy. It binds the connection to raw mode, writes the buffered
+// request bytes from the matching Pending, then streams response frames
+// back into the Pending's response pipe until the client closes the WS.
+func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions) error {
+	var req protocol.RegisterProxy
+	if err := protocol.DecodeAs(env, &req); err != nil {
+		return fmt.Errorf("decode registerProxy: %w", err)
+	}
+	if req.RequestID == "" {
+		return fail(ctx, conn, "registerProxy missing request_id")
+	}
+	pending := opts.Registry.TakePending(req.RequestID)
+	if pending == nil {
+		return fmt.Errorf("registerProxy: no pending request %q", req.RequestID)
+	}
+	conn.BindRequest(req.RequestID)
+
+	if err := conn.SendBinary(ctx, pending.RequestBytes); err != nil {
+		pending.FailResponse(err)
+		return fmt.Errorf("send request bytes: %w", err)
+	}
+	pending.MarkReady()
+
+	// Stream binary frames from the proxy WS to the response pipe until the
+	// connection closes (which signals end-of-response per docs/protocol.md §7.2).
+	for {
+		kind, data, err := conn.ReadFrame(ctx)
+		if err != nil {
+			if isExpectedCloseErr(err) {
+				pending.CloseResponse()
+				return nil
+			}
+			pending.FailResponse(err)
+			return fmt.Errorf("proxy read: %w", err)
+		}
+		if kind != protocol.FrameBinary {
+			// Tier-1 behavior: log and ignore stray text frames on a bound conn.
+			opts.logf("proxy: ignoring text frame on bound conn (request_id=%s)", req.RequestID)
+			continue
+		}
+		if err := pending.WriteResponseChunk(data); err != nil {
+			return fmt.Errorf("write response chunk: %w", err)
+		}
+	}
+}
+
+// fail sends authenticationFailed with the given message and returns an
+// error to the caller.
 func fail(ctx context.Context, conn *protocol.Conn, msg string) error {
 	if err := conn.SendEvent(ctx, protocol.EventAuthenticationFailed, protocol.Message{Message: msg}); err != nil {
 		return fmt.Errorf("send authenticationFailed (%s): %w", msg, err)
 	}
 	return errors.New(msg)
+}
+
+// isExpectedCloseErr reports whether err represents a clean transport shutdown
+// (peer close, EOF) that should not be logged as an error.
+func isExpectedCloseErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, context.Canceled) {
+		return true
+	}
+	var ce websocket.CloseError
+	if errors.As(err, &ce) {
+		switch ce.Code {
+		case websocket.StatusNormalClosure, websocket.StatusGoingAway, websocket.StatusNoStatusRcvd:
+			return true
+		}
+	}
+	return false
 }
 
 func newClientID() (string, error) {
@@ -171,9 +275,15 @@ func newClientID() (string, error) {
 }
 
 func randomSubdomain() (string, error) {
-	// Six bytes → 12 hex chars; collision risk is acceptable while there is
-	// no registry to dedupe against.
 	var b [6]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
+}
+
+func newRequestID() (string, error) {
+	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
 		return "", err
 	}

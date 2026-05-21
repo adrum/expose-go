@@ -66,6 +66,7 @@ func TestHandleControlHTTPAuthenticate(t *testing.T) {
 	if err := HandleControl(context.Background(), conn, ControlOptions{
 		Hostname:       "expose.example.com",
 		WelcomeMessage: "Welcome.",
+		Registry:       NewRegistry(),
 	}); err != nil {
 		t.Fatalf("HandleControl: %v", err)
 	}
@@ -105,7 +106,7 @@ func TestHandleControlGeneratesSubdomainWhenOmitted(t *testing.T) {
 		})}},
 	}
 	conn := protocol.NewConn(tr)
-	if err := HandleControl(context.Background(), conn, ControlOptions{Hostname: "h"}); err != nil {
+	if err := HandleControl(context.Background(), conn, ControlOptions{Hostname: "h", Registry: NewRegistry()}); err != nil {
 		t.Fatal(err)
 	}
 	env, _ := protocol.Decode(tr.tx[0].data)
@@ -123,7 +124,7 @@ func TestHandleControlRejectsTCPForNow(t *testing.T) {
 		})}},
 	}
 	conn := protocol.NewConn(tr)
-	err := HandleControl(context.Background(), conn, ControlOptions{Hostname: "h"})
+	err := HandleControl(context.Background(), conn, ControlOptions{Hostname: "h", Registry: NewRegistry()})
 	if err == nil {
 		t.Fatal("expected error for unsupported TCP")
 	}
@@ -141,7 +142,7 @@ func TestHandleControlRejectsUnexpectedFirstEvent(t *testing.T) {
 		rx: []frame{{protocol.FrameText, mustEncode(t, protocol.EventPong, struct{}{})}},
 	}
 	conn := protocol.NewConn(tr)
-	if err := HandleControl(context.Background(), conn, ControlOptions{}); err == nil {
+	if err := HandleControl(context.Background(), conn, ControlOptions{Registry: NewRegistry()}); err == nil {
 		t.Fatal("expected error")
 	}
 	if len(tr.tx) != 1 {
@@ -156,7 +157,7 @@ func TestHandleControlRejectsUnexpectedFirstEvent(t *testing.T) {
 // End-to-end: spin up the HTTP handler, dial via coder/websocket, verify the
 // X-Expose-Control header gate and a full authenticate handshake.
 func TestControlHandlerRejectsMissingHeader(t *testing.T) {
-	srv := httptest.NewServer(ControlHandler(ControlOptions{Hostname: "h"}))
+	srv := httptest.NewServer(ControlHandler(ControlOptions{Hostname: "h", Registry: NewRegistry()}))
 	defer srv.Close()
 	resp, err := http.Get(srv.URL + "/expose/control")
 	if err != nil {
@@ -172,6 +173,7 @@ func TestControlHandlerEndToEnd(t *testing.T) {
 	srv := httptest.NewServer(ControlHandler(ControlOptions{
 		Hostname:       "expose.example.com",
 		WelcomeMessage: "hi",
+		Registry:       NewRegistry(),
 	}))
 	defer srv.Close()
 
