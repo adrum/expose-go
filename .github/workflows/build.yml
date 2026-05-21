@@ -1,0 +1,70 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build ${{ matrix.target.os }}/${{ matrix.target.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { os: linux,  arch: amd64 }
+          - { os: linux,  arch: arm64 }
+          - { os: darwin, arch: arm64 }
+    env:
+      CGO_ENABLED: 0
+      GOOS: ${{ matrix.target.os }}
+      GOARCH: ${{ matrix.target.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: derive version
+        id: ver
+        run: |
+          version="$(git describe --tags --always --dirty 2>/dev/null || echo dev)"
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+
+      - name: build binaries
+        run: |
+          mkdir -p dist
+          ldflags="-s -w -X main.Version=${{ steps.ver.outputs.version }}"
+
+          go build -trimpath -ldflags "$ldflags" -o "dist/expose" ./cmd/expose
+          go build -trimpath -ldflags "$ldflags" -o "dist/expose-server" ./cmd/expose-server
+
+      - name: package
+        id: pkg
+        run: |
+          name="expose_${{ steps.ver.outputs.version }}_${{ matrix.target.os }}_${{ matrix.target.arch }}"
+          mkdir -p "out/${name}"
+          cp dist/expose dist/expose-server "out/${name}/"
+          if [ -f LICENSE ]; then cp LICENSE "out/${name}/"; fi
+          if [ -f README.md ]; then cp README.md "out/${name}/"; fi
+          tar -C out -czf "out/${name}.tar.gz" "${name}"
+          sha256sum "out/${name}.tar.gz" > "out/${name}.tar.gz.sha256"
+          echo "artifact=${name}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.artifact }}
+          path: |
+            out/${{ steps.pkg.outputs.artifact }}.tar.gz
+            out/${{ steps.pkg.outputs.artifact }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 30

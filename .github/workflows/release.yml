@@ -1,0 +1,91 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: build ${{ matrix.target.os }}/${{ matrix.target.arch }}
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - { os: linux,  arch: amd64 }
+          - { os: linux,  arch: arm64 }
+          - { os: darwin, arch: arm64 }
+    env:
+      CGO_ENABLED: 0
+      GOOS: ${{ matrix.target.os }}
+      GOARCH: ${{ matrix.target.arch }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: true
+
+      - name: build binaries
+        run: |
+          mkdir -p dist
+          version="${GITHUB_REF_NAME#v}"
+          ldflags="-s -w -X main.Version=${version}"
+
+          go build -trimpath -ldflags "$ldflags" -o "dist/expose" ./cmd/expose
+          go build -trimpath -ldflags "$ldflags" -o "dist/expose-server" ./cmd/expose-server
+
+      - name: package
+        id: pkg
+        run: |
+          version="${GITHUB_REF_NAME#v}"
+          name="expose_${version}_${{ matrix.target.os }}_${{ matrix.target.arch }}"
+          mkdir -p "out/${name}"
+          cp dist/expose dist/expose-server "out/${name}/"
+          if [ -f LICENSE ]; then cp LICENSE "out/${name}/"; fi
+          if [ -f README.md ]; then cp README.md "out/${name}/"; fi
+          tar -C out -czf "out/${name}.tar.gz" "${name}"
+          sha256sum "out/${name}.tar.gz" | sed "s| out/||" > "out/${name}.tar.gz.sha256"
+          echo "name=${name}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.pkg.outputs.name }}
+          path: |
+            out/${{ steps.pkg.outputs.name }}.tar.gz
+            out/${{ steps.pkg.outputs.name }}.tar.gz.sha256
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    name: publish release
+    runs-on: ubuntu-latest
+    needs: build
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+
+      - name: combine checksums
+        run: |
+          cd out
+          # One canonical checksums file across all artifacts.
+          cat *.sha256 | sort > checksums.txt
+          rm -f *.sha256
+
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            out/*.tar.gz
+            out/checksums.txt
+          generate_release_notes: true
+          fail_on_unmatched_files: true
