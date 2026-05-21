@@ -2,8 +2,9 @@
 // WebSocket connections from expose clients and proxies public HTTP/TCP
 // traffic through them to the clients' local upstreams.
 //
-// At the moment, only the admin dashboard surface is wired up. The
-// protocol/tunneling pieces come later; see docs/protocol.md.
+// At the moment HTTP tunnelling and the admin dashboard surface are wired
+// up; TCP port sharing and auth-token validation are pending. See
+// docs/protocol.md.
 package main
 
 import (
@@ -27,12 +28,23 @@ func main() {
 	)
 	flag.Parse()
 
+	registry := server.NewRegistry()
+	logger := log.New(os.Stderr, "[expose-server] ", log.LstdFlags)
+
 	mux := http.NewServeMux()
 	admin.Mount(mux, admin.NewFakeDataSource(*hostname))
 	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{
 		Hostname:       *hostname,
 		WelcomeMessage: "Thank you for using expose.",
-		Logger:         log.New(os.Stderr, "[control] ", log.LstdFlags),
+		Registry:       registry,
+		Logger:         logger,
+	}))
+	// Public-traffic catch-all. Must be registered last so the more specific
+	// admin and control routes win.
+	mux.Handle("/", server.TunnelHandler(server.TunnelOptions{
+		Registry: registry,
+		Hostname: *hostname,
+		Logger:   logger,
 	}))
 
 	fmt.Printf("expose-server %s — dashboard at http://%s\n", Version, *addr)
