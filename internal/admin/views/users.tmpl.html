@@ -1,0 +1,55 @@
+{{ define "content" }}
+<header class="flex items-center justify-between mb-6">
+    <div>
+        <h1 class="text-2xl font-bold">Users</h1>
+        <p class="text-sm text-gray-500 dark:text-gray-400">{{ .Total }} total · page {{ .Page }} of {{ .LastPage }}</p>
+    </div>
+    <form class="flex gap-2"
+          hx-get="/users/rows"
+          hx-target="#users-tbody"
+          hx-trigger="input changed delay:200ms from:find input, search from:find input"
+          hx-swap="innerHTML">
+        <input type="search" name="q" placeholder="Search name or token…"
+               class="w-72 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm focus:border-primary focus:ring-0 focus:outline-none">
+    </form>
+</header>
+
+<div class="rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden">
+    <table class="w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-900/50 text-gray-500 dark:text-gray-400 text-left">
+            <tr>
+                <th class="px-4 py-3 font-medium">Name</th>
+                <th class="px-4 py-3 font-medium">Auth token</th>
+                <th class="px-4 py-3 font-medium">Custom subdomains</th>
+                <th class="px-4 py-3 font-medium">TCP ports</th>
+                <th class="px-4 py-3 font-medium">Created</th>
+                <th class="px-4 py-3 font-medium w-12"></th>
+            </tr>
+        </thead>
+        <tbody id="users-tbody">
+            {{ template "users-rows" . }}
+        </tbody>
+    </table>
+</div>
+{{ end }}
+
+{{ define "users-rows" }}
+    {{ range .Users }}
+        <tr class="border-t border-gray-100 dark:border-gray-800">
+            <td class="px-4 py-3">{{ .Name }}</td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-500">{{ .AuthTokenShort }}</td>
+            <td class="px-4 py-3">{{ if .CanSpecifySubdomains }}<span class="text-green-500">✓</span>{{ else }}<span class="text-gray-400">—</span>{{ end }}</td>
+            <td class="px-4 py-3">{{ if .CanShareTcpPorts }}<span class="text-green-500">✓</span>{{ else }}<span class="text-gray-400">—</span>{{ end }}</td>
+            <td class="px-4 py-3 text-gray-500 dark:text-gray-400">{{ .CreatedAt.Format "Jan 2 2006" }}</td>
+            <td class="px-4 py-3 text-right">
+                <button hx-delete="/api/users/{{ .ID }}"
+                        hx-confirm="Delete user {{ .Name }}?"
+                        hx-target="closest tr"
+                        hx-swap="outerHTML"
+                        class="text-xs text-gray-400 hover:text-red-500">Delete</button>
+            </td>
+        </tr>
+    {{ else }}
+        <tr><td colspan="6" class="px-4 py-10 text-center text-gray-400">No users.</td></tr>
+    {{ end }}
+{{ end }}

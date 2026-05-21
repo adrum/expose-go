@@ -1,0 +1,118 @@
+package admin
+
+import (
+	"strings"
+	"sync"
+	"time"
+)
+
+// FakeDataSource is an in-memory DataSource for the dashboard demo and
+// tests. It will be replaced by a real store once the tunnel/server
+// package exists; nothing outside this package should depend on it.
+type FakeDataSource struct {
+	mu       sync.Mutex
+	users    []User
+	sites    []Site
+	hostname string
+}
+
+func NewFakeDataSource(hostname string) *FakeDataSource {
+	now := time.Now()
+	return &FakeDataSource{
+		hostname: hostname,
+		users: []User{
+			{1, "Default", "a8f4b3c2e1d09876fedcba0987654321", true, true, 5, now.Add(-72 * time.Hour)},
+			{2, "Marcel", "11112222333344445555666677778888", true, false, 1, now.Add(-24 * time.Hour)},
+			{3, "Diana", "abcdef0123456789abcdef0123456789", false, false, 1, now.Add(-3 * time.Hour)},
+		},
+		sites: []Site{
+			{1, "midscale", "127.0.0.1:3000", "a8f4b3c2e1d09876fedcba0987654321", now.Add(-2 * time.Hour)},
+			{2, "demo", "127.0.0.1:8000", "11112222333344445555666677778888", now.Add(-30 * time.Minute)},
+		},
+	}
+}
+
+func (f *FakeDataSource) Hostname() string { return f.hostname }
+
+func (f *FakeDataSource) Sites(q string) []Site {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if q == "" {
+		out := make([]Site, len(f.sites))
+		copy(out, f.sites)
+		return out
+	}
+	q = strings.ToLower(q)
+	var out []Site
+	for _, s := range f.sites {
+		if strings.Contains(strings.ToLower(s.Subdomain), q) || strings.Contains(strings.ToLower(s.AuthToken), q) {
+			out = append(out, s)
+		}
+	}
+	return out
+}
+
+func (f *FakeDataSource) Users(q string, page, perPage int) ([]User, int) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	var filtered []User
+	q = strings.ToLower(q)
+	for _, u := range f.users {
+		if q == "" || strings.Contains(strings.ToLower(u.Name), q) || strings.Contains(strings.ToLower(u.AuthToken), q) {
+			filtered = append(filtered, u)
+		}
+	}
+	total := len(filtered)
+	if perPage <= 0 {
+		perPage = 20
+	}
+	if page <= 0 {
+		page = 1
+	}
+	start := (page - 1) * perPage
+	if start >= total {
+		return []User{}, total
+	}
+	end := start + perPage
+	if end > total {
+		end = total
+	}
+	return filtered[start:end], total
+}
+
+func (f *FakeDataSource) Settings() []Setting {
+	return []Setting{
+		{"Hostname", f.hostname},
+		{"Validate auth tokens", "true"},
+		{"Maximum connection length", "0 (unlimited)"},
+		{"Connection cooldown", "0 (disabled)"},
+		{"Max open connections per user", "0 (unlimited)"},
+		{"Reserved subdomains", "—"},
+		{"TCP port sharing", "enabled"},
+		{"TCP port range", "50000–60000"},
+	}
+}
+
+func (f *FakeDataSource) DisconnectSite(id int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, s := range f.sites {
+		if s.ID == id {
+			f.sites = append(f.sites[:i], f.sites[i+1:]...)
+			return true
+		}
+	}
+	return false
+}
+
+func (f *FakeDataSource) DeleteUser(id int) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, u := range f.users {
+		if u.ID == id {
+			f.users = append(f.users[:i], f.users[i+1:]...)
+			return true
+		}
+	}
+	return false
+}

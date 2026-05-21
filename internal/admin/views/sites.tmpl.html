@@ -1,0 +1,56 @@
+{{ define "content" }}
+<header class="flex items-center justify-between mb-6">
+    <div>
+        <h1 class="text-2xl font-bold">Sites</h1>
+        <p class="text-sm text-gray-500 dark:text-gray-400">{{ len .Sites }} active tunnel{{ if ne (len .Sites) 1 }}s{{ end }}.</p>
+    </div>
+    <form class="flex gap-2"
+          hx-get="/sites/rows"
+          hx-target="#sites-tbody"
+          hx-trigger="input changed delay:200ms from:find input, search from:find input"
+          hx-swap="innerHTML">
+        <input type="search" name="q" placeholder="Search subdomain or token…"
+               class="w-72 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm focus:border-primary focus:ring-0 focus:outline-none">
+    </form>
+</header>
+
+<div class="rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden">
+    <table class="w-full text-sm">
+        <thead class="bg-gray-50 dark:bg-gray-900/50 text-gray-500 dark:text-gray-400 text-left">
+            <tr>
+                <th class="px-4 py-3 font-medium">Subdomain</th>
+                <th class="px-4 py-3 font-medium">Host</th>
+                <th class="px-4 py-3 font-medium">Auth token</th>
+                <th class="px-4 py-3 font-medium">Connected</th>
+                <th class="px-4 py-3 font-medium w-12"></th>
+            </tr>
+        </thead>
+        <tbody id="sites-tbody">
+            {{ template "sites-rows" . }}
+        </tbody>
+    </table>
+</div>
+{{ end }}
+
+{{ define "sites-rows" }}
+    {{ range .Sites }}
+        <tr class="border-t border-gray-100 dark:border-gray-800">
+            <td class="px-4 py-3 font-mono">
+                <a href="https://{{ .Subdomain }}.{{ $.Hostname }}" target="_blank" rel="noopener"
+                   class="text-primary hover:underline">{{ .Subdomain }}</a>
+            </td>
+            <td class="px-4 py-3 font-mono text-gray-600 dark:text-gray-300">{{ .Host }}</td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-500">{{ .AuthTokenShort }}</td>
+            <td class="px-4 py-3 text-gray-500 dark:text-gray-400">{{ .ConnectedAt.Format "Jan 2 15:04" }}</td>
+            <td class="px-4 py-3 text-right">
+                <button hx-delete="/api/sites/{{ .ID }}"
+                        hx-confirm="Disconnect {{ .Subdomain }}?"
+                        hx-target="closest tr"
+                        hx-swap="outerHTML"
+                        class="text-xs text-gray-400 hover:text-red-500">Disconnect</button>
+            </td>
+        </tr>
+    {{ else }}
+        <tr><td colspan="5" class="px-4 py-10 text-center text-gray-400">No tunnels connected.</td></tr>
+    {{ end }}
+{{ end }}
