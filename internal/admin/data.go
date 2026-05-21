@@ -20,11 +20,11 @@ type User struct {
 func (u User) AuthTokenShort() string { return shortToken(u.AuthToken) }
 
 type Site struct {
-	ID             int
-	Subdomain      string
-	Host           string
-	AuthToken      string
-	ConnectedAt    time.Time
+	ID          int
+	Subdomain   string
+	Host        string
+	AuthToken   string
+	ConnectedAt time.Time
 }
 
 func (s Site) AuthTokenShort() string { return shortToken(s.AuthToken) }
