@@ -11,8 +11,10 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 
 	"github.com/adrum/expose-go/internal/admin"
+	"github.com/adrum/expose-go/internal/server"
 )
 
 // Version is injected at build time via -ldflags "-X main.Version=...".
@@ -27,6 +29,11 @@ func main() {
 
 	mux := http.NewServeMux()
 	admin.Mount(mux, admin.NewFakeDataSource(*hostname))
+	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{
+		Hostname:       *hostname,
+		WelcomeMessage: "Thank you for using expose.",
+		Logger:         log.New(os.Stderr, "[control] ", log.LstdFlags),
+	}))
 
 	fmt.Printf("expose-server %s — dashboard at http://%s\n", Version, *addr)
 	if err := http.ListenAndServe(*addr, mux); err != nil {
