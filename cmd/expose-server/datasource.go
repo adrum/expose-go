@@ -137,6 +137,58 @@ func (a *adminDataSource) CreateUser(input admin.CreateUserInput) (admin.User, e
 	}, nil
 }
 
+func (a *adminDataSource) GetUser(id int) (admin.User, error) {
+	if a.store == nil {
+		return admin.User{}, admin.ErrNotFound
+	}
+	u, err := a.store.FindByID(int64(id))
+	if err != nil {
+		// sqlstore surfaces server.ErrUserNotFound; the admin layer has
+		// its own sentinel so it does not have to know about server's.
+		return admin.User{}, admin.ErrNotFound
+	}
+	return admin.User{
+		ID:                   u.ID,
+		Name:                 u.Name,
+		AuthToken:            u.Token,
+		CanSpecifySubdomains: u.CanSpecifySubdomains,
+		CanSpecifyDomains:    u.CanSpecifyDomains,
+		CanShareTcpPorts:     u.CanShareTCPPorts,
+		MaxConnections:       u.MaxConnections,
+	}, nil
+}
+
+func (a *adminDataSource) UpdateUser(id int, input admin.UpdateUserInput) (admin.User, error) {
+	if a.store == nil {
+		return admin.User{}, admin.ErrNotFound
+	}
+	err := a.store.UpdateUser(int64(id), &server.User{
+		Name:                 input.Name,
+		CanSpecifySubdomains: input.CanSpecifySubdomains,
+		CanSpecifyDomains:    input.CanSpecifyDomains,
+		CanShareTCPPorts:     input.CanShareTcpPorts,
+		MaxConnections:       input.MaxConnections,
+	})
+	if err != nil {
+		return admin.User{}, err
+	}
+	return a.GetUser(id)
+}
+
+func (a *adminDataSource) RegenerateUserToken(id int) (string, error) {
+	if a.store == nil {
+		return "", admin.ErrNotFound
+	}
+	token, err := generateToken()
+	if err != nil {
+		return "", err
+	}
+	if err := a.store.UpdateUserToken(int64(id), token); err != nil {
+		return "", err
+	}
+	return token, nil
+}
+
 // generateToken returns 16 random bytes as a 32-char hex string. The token
 // is the operator's only credential, so the value never leaves this binary
 // unless the operator copies it from the dashboard's one-shot flash.
