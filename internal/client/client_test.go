@@ -1,6 +1,7 @@
 package client_test
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -136,6 +137,44 @@ func TestEndToEndPOSTWithBody(t *testing.T) {
 		t.Fatalf("status = %d", resp.StatusCode)
 	}
 	if string(body) != "got 10 bytes: hello body" {
+		t.Fatalf("body = %q", body)
+	}
+}
+
+// TestEndToEndLargeUploadStreams exercises the multi-frame body path.
+// The body is large enough that the server's 64 KiB frame buffer slices it
+// into many frames; we assert the upstream sees every byte intact.
+func TestEndToEndLargeUploadStreams(t *testing.T) {
+	const size = 512 * 1024 // 512 KiB → ~8 frames at 64 KiB each
+	expected := bytes.Repeat([]byte("expose-streaming-test\n"), size/22+1)[:size]
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		got, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if !bytes.Equal(got, expected) {
+			http.Error(w, fmt.Sprintf("body mismatch: got %d bytes, want %d", len(got), len(expected)), 400)
+			return
+		}
+		fmt.Fprintf(w, "echoed %d bytes", len(got))
+	})
+	f := newFixture(t, upstream, "uploader")
+
+	u, _ := url.Parse(f.tunnelSrv.URL)
+	req, _ := http.NewRequest("POST", u.String(), bytes.NewReader(expected))
+	req.Host = f.sess.Info().Subdomain + ".example.com"
+	req.ContentLength = int64(len(expected))
+	resp, err := f.tunnelSrv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, body = %q", resp.StatusCode, body)
+	}
+	if string(body) != fmt.Sprintf("echoed %d bytes", size) {
 		t.Fatalf("body = %q", body)
 	}
 }

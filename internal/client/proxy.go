@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 
 	"github.com/adrum/expose-go/internal/protocol"
@@ -22,9 +23,12 @@ var upstreamClient = &http.Client{
 }
 
 // handleProxy opens a fresh proxy WS, registers it against the given
-// request_id, replays the request against the local upstream, and writes
-// the response back. Closing the WS signals end-of-response to the server
-// (docs/protocol.md §7.2).
+// request_id, replays the streamed request against the local upstream, and
+// writes the response back. The server sends the request as one or more
+// binary frames (headers in the first, body chunks in subsequent ones); we
+// concatenate them through an io.Pipe so http.ReadRequest sees a normal
+// stream and parsed.Body lazily reads body bytes as they arrive.
+// Closing the WS signals end-of-response to the server (docs/protocol.md §7.2).
 func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) error {
 	transport, _, err := wstransport.Dial(ctx, s.ctrlURL, http.Header{"X-Expose-Control": []string{"enabled"}})
 	if err != nil {
@@ -41,16 +45,35 @@ func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) erro
 	}
 	proxy.BindRequest(cp.RequestID)
 
-	// Receive the serialized HTTP request.
-	kind, reqBytes, err := proxy.ReadFrame(ctx)
-	if err != nil {
-		return fmt.Errorf("read request bytes: %w", err)
-	}
-	if kind != protocol.FrameBinary {
-		return fmt.Errorf("expected binary request frame, got %v", kind)
-	}
+	// Feed incoming request frames into a pipe so http.ReadRequest can
+	// stream-parse them. The goroutine runs until the request body is
+	// fully consumed by the upstream call (we close the reader to unblock
+	// any pending pw.Write) or the ctx is cancelled.
+	readCtx, cancelRead := context.WithCancel(ctx)
+	pr, pw := io.Pipe()
+	defer func() {
+		cancelRead()
+		_ = pr.Close()
+	}()
+	go func() {
+		defer pw.Close()
+		for {
+			kind, data, err := proxy.ReadFrame(readCtx)
+			if err != nil {
+				_ = pw.CloseWithError(err)
+				return
+			}
+			if kind != protocol.FrameBinary {
+				// Stray text frame on a bound proxy WS — ignore.
+				continue
+			}
+			if _, err := pw.Write(data); err != nil {
+				return
+			}
+		}
+	}()
 
-	parsed, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(reqBytes)))
+	parsed, err := http.ReadRequest(bufio.NewReader(pr))
 	if err != nil {
 		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, "expose: parse request: "+err.Error())
 	}
