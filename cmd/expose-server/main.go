@@ -24,22 +24,57 @@ var Version = "dev"
 
 func main() {
 	var (
-		addr     = flag.String("addr", ":8080", "address to listen on")
-		hostname = flag.String("hostname", "localhost", "public hostname for tunnels (admin lives on this host; tunnels on subdomains)")
+		addr        = flag.String("addr", ":8080", "address to listen on")
+		hostname    = flag.String("hostname", "localhost", "public hostname for tunnels (admin lives on this host; tunnels on subdomains)")
+		validate    = flag.Bool("validate-tokens", false, "require a known authToken on the dial query (otherwise accept all connections as anonymous)")
+		seedToken   = flag.String("seed-token", "", "if set with -validate-tokens, seed a single user with this token having all flags enabled")
+		seedUserID  = flag.Int("seed-user-id", 1, "id assigned to the seeded user")
+		maxConns    = flag.Int("max-connections-per-user", 0, "per-user active connection cap (0 = unlimited)")
+		reservedRaw = flag.String("reserved-subdomains", "", "comma-separated subdomains that clients cannot claim")
 	)
 	flag.Parse()
 
 	registry := server.NewRegistry()
 	logger := log.New(os.Stderr, "[expose-server] ", log.LstdFlags)
 
+	var users server.UserStore
+	if *validate {
+		store := server.NewMemoryUserStore()
+		if *seedToken != "" {
+			store.Add(&server.User{
+				ID:                   *seedUserID,
+				Name:                 "seed",
+				Token:                *seedToken,
+				CanSpecifySubdomains: true,
+				CanSpecifyDomains:    true,
+				CanShareTCPPorts:     true,
+				MaxConnections:       *maxConns,
+			})
+			fmt.Printf("seeded user id=%d token=%s\n", *seedUserID, *seedToken)
+		}
+		users = store
+	}
+
+	var reserved []string
+	if *reservedRaw != "" {
+		for _, s := range strings.Split(*reservedRaw, ",") {
+			if s = strings.TrimSpace(s); s != "" {
+				reserved = append(reserved, s)
+			}
+		}
+	}
+
 	adminMux := http.NewServeMux()
 	admin.Mount(adminMux, admin.NewFakeDataSource(*hostname))
 
 	control := server.ControlHandler(server.ControlOptions{
-		Hostname:       *hostname,
-		WelcomeMessage: "Thank you for using expose.",
-		Registry:       registry,
-		Logger:         logger,
+		Hostname:           *hostname,
+		WelcomeMessage:     "Thank you for using expose.",
+		Registry:           registry,
+		ValidateAuthTokens: *validate,
+		Users:              users,
+		ReservedSubdomains: reserved,
+		Logger:             logger,
 	})
 	tunnel := server.TunnelHandler(server.TunnelOptions{
 		Registry: registry,
