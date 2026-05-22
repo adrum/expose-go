@@ -160,8 +160,7 @@ func (h *handler) settingsIndex(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *handler) apiDisconnectSite(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.Atoi(r.PathValue("id"))
-	if !h.ds.DisconnectSite(id) {
+	if !h.ds.DisconnectSite(r.PathValue("id")) {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}

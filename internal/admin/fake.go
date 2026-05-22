@@ -26,8 +26,8 @@ func NewFakeDataSource(hostname string) *FakeDataSource {
 			{3, "Diana", "abcdef0123456789abcdef0123456789", false, false, 1, now.Add(-3 * time.Hour)},
 		},
 		sites: []Site{
-			{1, "midscale", "127.0.0.1:3000", "a8f4b3c2e1d09876fedcba0987654321", now.Add(-2 * time.Hour)},
-			{2, "demo", "127.0.0.1:8000", "11112222333344445555666677778888", now.Add(-30 * time.Minute)},
+			{"midscale", "midscale", "127.0.0.1:3000", "a8f4b3c2e1d09876fedcba0987654321", now.Add(-2 * time.Hour)},
+			{"demo", "demo", "127.0.0.1:8000", "11112222333344445555666677778888", now.Add(-30 * time.Minute)},
 		},
 	}
 }
@@ -93,7 +93,7 @@ func (f *FakeDataSource) Settings() []Setting {
 	}
 }
 
-func (f *FakeDataSource) DisconnectSite(id int) bool {
+func (f *FakeDataSource) DisconnectSite(id string) bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for i, s := range f.sites {

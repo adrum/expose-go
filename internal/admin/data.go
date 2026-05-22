@@ -20,7 +20,10 @@ type User struct {
 func (u User) AuthTokenShort() string { return shortToken(u.AuthToken) }
 
 type Site struct {
-	ID          int
+	// ID is the stable identifier used in /api/sites/{id}. For live tunnels
+	// the registry uses the subdomain as the id; fake/test sources may use
+	// anything unique.
+	ID          string
 	Subdomain   string
 	Host        string
 	AuthToken   string
@@ -41,7 +44,7 @@ type DataSource interface {
 	Sites(query string) []Site
 	Users(query string, page, perPage int) (users []User, total int)
 	Settings() []Setting
-	DisconnectSite(id int) bool
+	DisconnectSite(id string) bool
 	DeleteUser(id int) bool
 	Hostname() string
 }

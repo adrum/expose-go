@@ -91,7 +91,7 @@ func TestDisconnectSiteRemovesIt(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.Close()
 
-	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sites/1", nil)
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sites/midscale", nil)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -114,7 +114,7 @@ func TestDisconnectSiteUnknownIs404(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.Close()
 
-	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sites/999", nil)
+	req, _ := http.NewRequest(http.MethodDelete, srv.URL+"/api/sites/does-not-exist", nil)
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
