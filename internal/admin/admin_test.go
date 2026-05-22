@@ -3,6 +3,7 @@ package admin_test
 import (
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 
@@ -163,6 +164,61 @@ func TestUsersSearchFiltersAcrossNameAndToken(t *testing.T) {
 	body = getBody(t, srv.URL+"/users/rows?q=1111", http.StatusOK)
 	if !strings.Contains(body, "Marcel") {
 		t.Errorf("expected Marcel when searching by token prefix")
+	}
+}
+
+func TestCreateUserPostRedirectsWithNewToken(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	form := url.Values{
+		"name":                   {"alice"},
+		"max_connections":        {"3"},
+		"can_specify_subdomains": {"on"},
+		"can_share_tcp_ports":    {"on"},
+	}
+	res, err := c.PostForm(srv.URL+"/users", form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", res.StatusCode)
+	}
+	loc := res.Header.Get("Location")
+	if !strings.HasPrefix(loc, "/users?new_token=") {
+		t.Fatalf("Location = %q, want /users?new_token=…", loc)
+	}
+
+	// Follow the redirect; the new token flash should be present and the
+	// user should appear in the users list.
+	body := getBody(t, srv.URL+loc, http.StatusOK)
+	if !strings.Contains(body, "User created. Auth token") {
+		t.Errorf("flash banner missing in response")
+	}
+	if !strings.Contains(body, "alice") {
+		t.Errorf("new user not in /users list")
+	}
+}
+
+func TestCreateUserMissingNameRedirectsWithError(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+	res, err := c.PostForm(srv.URL+"/users", url.Values{"name": {""}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	loc := res.Header.Get("Location")
+	if !strings.Contains(loc, "error=") {
+		t.Fatalf("expected error= in redirect, got %q", loc)
+	}
+	body := getBody(t, srv.URL+loc, http.StatusOK)
+	if !strings.Contains(body, "name is required") {
+		t.Errorf("error banner missing")
 	}
 }
 

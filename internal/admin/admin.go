@@ -15,7 +15,9 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
+	"strings"
 )
 
 //go:embed views/*.tmpl.html
@@ -34,6 +36,7 @@ func Mount(mux *http.ServeMux, ds DataSource) {
 	mux.HandleFunc("GET /sites/rows", h.sitesRows)
 	mux.HandleFunc("GET /users", h.usersIndex)
 	mux.HandleFunc("GET /users/rows", h.usersRows)
+	mux.HandleFunc("POST /users", h.usersCreate)
 	mux.HandleFunc("GET /settings", h.settingsIndex)
 
 	mux.HandleFunc("DELETE /api/sites/{id}", h.apiDisconnectSite)
@@ -105,6 +108,13 @@ type usersData struct {
 	Total    int
 	Page     int
 	LastPage int
+
+	// NewToken is the freshly created user's token, surfaced via a redirect
+	// flash so the operator can copy it once. The token is not echoed back
+	// after the next page load.
+	NewToken string
+	// ErrorMsg surfaces a creation error from the redirect flash.
+	ErrorMsg string
 }
 
 func (h *handler) usersIndex(w http.ResponseWriter, r *http.Request) {
@@ -124,6 +134,8 @@ func (h *handler) usersIndex(w http.ResponseWriter, r *http.Request) {
 		Total:    total,
 		Page:     page,
 		LastPage: last,
+		NewToken: r.URL.Query().Get("new_token"),
+		ErrorMsg: r.URL.Query().Get("error"),
 	})
 }
 
@@ -157,6 +169,34 @@ func (h *handler) settingsIndex(w http.ResponseWriter, r *http.Request) {
 		baseData: h.base("Settings", "settings"),
 		Settings: h.ds.Settings(),
 	})
+}
+
+func (h *handler) usersCreate(w http.ResponseWriter, r *http.Request) {
+	if err := r.ParseForm(); err != nil {
+		http.Redirect(w, r, "/users?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		http.Redirect(w, r, "/users?error="+url.QueryEscape("name is required"), http.StatusSeeOther)
+		return
+	}
+	maxConns, _ := strconv.Atoi(r.FormValue("max_connections"))
+	if maxConns < 0 {
+		maxConns = 0
+	}
+	user, err := h.ds.CreateUser(CreateUserInput{
+		Name:                 name,
+		CanSpecifySubdomains: r.FormValue("can_specify_subdomains") != "",
+		CanSpecifyDomains:    r.FormValue("can_specify_domains") != "",
+		CanShareTcpPorts:     r.FormValue("can_share_tcp_ports") != "",
+		MaxConnections:       maxConns,
+	})
+	if err != nil {
+		http.Redirect(w, r, "/users?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		return
+	}
+	http.Redirect(w, r, "/users?new_token="+url.QueryEscape(user.AuthToken), http.StatusSeeOther)
 }
 
 func (h *handler) apiDisconnectSite(w http.ResponseWriter, r *http.Request) {

@@ -12,9 +12,21 @@ type User struct {
 	Name                 string
 	AuthToken            string
 	CanSpecifySubdomains bool
+	CanSpecifyDomains    bool
 	CanShareTcpPorts     bool
 	MaxConnections       int
 	CreatedAt            time.Time
+}
+
+// CreateUserInput carries the form fields a CreateUser handler accepts.
+// The DataSource is responsible for token generation so the admin layer
+// stays free of crypto concerns.
+type CreateUserInput struct {
+	Name                 string
+	CanSpecifySubdomains bool
+	CanSpecifyDomains    bool
+	CanShareTcpPorts     bool
+	MaxConnections       int
 }
 
 func (u User) AuthTokenShort() string { return shortToken(u.AuthToken) }
@@ -46,6 +58,10 @@ type DataSource interface {
 	Settings() []Setting
 	DisconnectSite(id string) bool
 	DeleteUser(id int) bool
+	// CreateUser generates a fresh auth token, persists the user, and
+	// returns the populated User (including the generated token, which is
+	// the only chance the operator has to copy it).
+	CreateUser(input CreateUserInput) (User, error)
 	Hostname() string
 }
 

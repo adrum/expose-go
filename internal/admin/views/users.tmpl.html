@@ -14,14 +14,45 @@
     </form>
 </header>
 
+{{ if .NewToken }}
+<div class="mb-4 rounded-md border border-green-200 bg-green-50 dark:border-green-900 dark:bg-green-950 px-4 py-3 text-sm">
+    <p class="font-medium text-green-800 dark:text-green-200">User created. Auth token (shown once):</p>
+    <code class="mt-1 block font-mono text-xs break-all text-green-900 dark:text-green-100">{{ .NewToken }}</code>
+</div>
+{{ end }}
+{{ if .ErrorMsg }}
+<div class="mb-4 rounded-md border border-red-200 bg-red-50 dark:border-red-900 dark:bg-red-950 px-4 py-3 text-sm text-red-800 dark:text-red-200">
+    {{ .ErrorMsg }}
+</div>
+{{ end }}
+
+<form method="POST" action="/users"
+      class="mb-6 flex flex-wrap items-end gap-3 rounded-md border border-gray-200 dark:border-gray-700 p-4">
+    <div class="flex flex-col">
+        <label class="text-xs text-gray-500 mb-1">Name</label>
+        <input name="name" required placeholder="alice"
+               class="rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm focus:border-primary focus:ring-0 focus:outline-none">
+    </div>
+    <div class="flex flex-col">
+        <label class="text-xs text-gray-500 mb-1">Max connections</label>
+        <input name="max_connections" type="number" min="0" value="0"
+               class="w-24 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm focus:border-primary focus:ring-0 focus:outline-none">
+    </div>
+    <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="can_specify_subdomains" checked> Custom subdomains</label>
+    <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="can_specify_domains"> Custom domains</label>
+    <label class="flex items-center gap-2 text-sm"><input type="checkbox" name="can_share_tcp_ports"> Share TCP ports</label>
+    <button type="submit" class="rounded bg-primary px-4 py-2 text-sm font-medium text-white hover:opacity-90">Create user</button>
+</form>
+
 <div class="rounded-md border border-gray-200 dark:border-gray-700 overflow-hidden">
     <table class="w-full text-sm">
         <thead class="bg-gray-50 dark:bg-gray-900/50 text-gray-500 dark:text-gray-400 text-left">
             <tr>
                 <th class="px-4 py-3 font-medium">Name</th>
                 <th class="px-4 py-3 font-medium">Auth token</th>
-                <th class="px-4 py-3 font-medium">Custom subdomains</th>
-                <th class="px-4 py-3 font-medium">TCP ports</th>
+                <th class="px-4 py-3 font-medium">Subdomains</th>
+                <th class="px-4 py-3 font-medium">Domains</th>
+                <th class="px-4 py-3 font-medium">TCP</th>
                 <th class="px-4 py-3 font-medium">Created</th>
                 <th class="px-4 py-3 font-medium w-12"></th>
             </tr>
@@ -39,8 +70,9 @@
             <td class="px-4 py-3">{{ .Name }}</td>
             <td class="px-4 py-3 font-mono text-xs text-gray-500">{{ .AuthTokenShort }}</td>
             <td class="px-4 py-3">{{ if .CanSpecifySubdomains }}<span class="text-green-500">✓</span>{{ else }}<span class="text-gray-400">—</span>{{ end }}</td>
+            <td class="px-4 py-3">{{ if .CanSpecifyDomains }}<span class="text-green-500">✓</span>{{ else }}<span class="text-gray-400">—</span>{{ end }}</td>
             <td class="px-4 py-3">{{ if .CanShareTcpPorts }}<span class="text-green-500">✓</span>{{ else }}<span class="text-gray-400">—</span>{{ end }}</td>
-            <td class="px-4 py-3 text-gray-500 dark:text-gray-400">{{ .CreatedAt.Format "Jan 2 2006" }}</td>
+            <td class="px-4 py-3 text-gray-500 dark:text-gray-400">{{ if .CreatedAt.IsZero }}—{{ else }}{{ .CreatedAt.Format "Jan 2 2006" }}{{ end }}</td>
             <td class="px-4 py-3 text-right">
                 <button hx-delete="/api/users/{{ .ID }}"
                         hx-confirm="Delete user {{ .Name }}?"
@@ -50,6 +82,6 @@
             </td>
         </tr>
     {{ else }}
-        <tr><td colspan="6" class="px-4 py-10 text-center text-gray-400">No users.</td></tr>
+        <tr><td colspan="7" class="px-4 py-10 text-center text-gray-400">No users.</td></tr>
     {{ end }}
 {{ end }}

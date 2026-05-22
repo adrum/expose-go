@@ -1,6 +1,7 @@
 package admin
 
 import (
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -14,20 +15,22 @@ type FakeDataSource struct {
 	users    []User
 	sites    []Site
 	hostname string
+	nextID   int
 }
 
 func NewFakeDataSource(hostname string) *FakeDataSource {
 	now := time.Now()
 	return &FakeDataSource{
 		hostname: hostname,
+		nextID:   4,
 		users: []User{
-			{1, "Default", "a8f4b3c2e1d09876fedcba0987654321", true, true, 5, now.Add(-72 * time.Hour)},
-			{2, "Marcel", "11112222333344445555666677778888", true, false, 1, now.Add(-24 * time.Hour)},
-			{3, "Diana", "abcdef0123456789abcdef0123456789", false, false, 1, now.Add(-3 * time.Hour)},
+			{ID: 1, Name: "Default", AuthToken: "a8f4b3c2e1d09876fedcba0987654321", CanSpecifySubdomains: true, CanShareTcpPorts: true, MaxConnections: 5, CreatedAt: now.Add(-72 * time.Hour)},
+			{ID: 2, Name: "Marcel", AuthToken: "11112222333344445555666677778888", CanSpecifySubdomains: true, MaxConnections: 1, CreatedAt: now.Add(-24 * time.Hour)},
+			{ID: 3, Name: "Diana", AuthToken: "abcdef0123456789abcdef0123456789", MaxConnections: 1, CreatedAt: now.Add(-3 * time.Hour)},
 		},
 		sites: []Site{
-			{"midscale", "midscale", "127.0.0.1:3000", "a8f4b3c2e1d09876fedcba0987654321", now.Add(-2 * time.Hour)},
-			{"demo", "demo", "127.0.0.1:8000", "11112222333344445555666677778888", now.Add(-30 * time.Minute)},
+			{ID: "midscale", Subdomain: "midscale", Host: "127.0.0.1:3000", AuthToken: "a8f4b3c2e1d09876fedcba0987654321", ConnectedAt: now.Add(-2 * time.Hour)},
+			{ID: "demo", Subdomain: "demo", Host: "127.0.0.1:8000", AuthToken: "11112222333344445555666677778888", ConnectedAt: now.Add(-30 * time.Minute)},
 		},
 	}
 }
@@ -115,4 +118,26 @@ func (f *FakeDataSource) DeleteUser(id int) bool {
 		}
 	}
 	return false
+}
+
+func (f *FakeDataSource) CreateUser(input CreateUserInput) (User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	id := f.nextID
+	if id == 0 {
+		id = len(f.users) + 1
+	}
+	f.nextID = id + 1
+	u := User{
+		ID:                   id,
+		Name:                 input.Name,
+		AuthToken:            fmt.Sprintf("fake-%08d-token", id),
+		CanSpecifySubdomains: input.CanSpecifySubdomains,
+		CanSpecifyDomains:    input.CanSpecifyDomains,
+		CanShareTcpPorts:     input.CanShareTcpPorts,
+		MaxConnections:       input.MaxConnections,
+		CreatedAt:            time.Now(),
+	}
+	f.users = append(f.users, u)
+	return u, nil
 }
