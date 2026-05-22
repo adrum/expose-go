@@ -1,0 +1,181 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/adrum/expose-go/internal/config"
+)
+
+// withConfigFile points EXPOSE_CONFIG_FILE at a fresh path in t.TempDir
+// and returns it. The file does not exist yet — the first mutator that
+// runs creates it.
+func withConfigFile(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	t.Setenv("EXPOSE_CONFIG_FILE", path)
+	return path
+}
+
+func loadOrDie(t *testing.T, path string) config.Config {
+	t.Helper()
+	cfg, err := config.LoadFile(path, config.FormatYAML)
+	if err != nil {
+		t.Fatalf("loadFile %s: %v", path, err)
+	}
+	return cfg
+}
+
+func TestTokenWritesNewFile(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runToken([]string{"new-token-123"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadOrDie(t, path)
+	if cfg.AuthToken != "new-token-123" {
+		t.Fatalf("AuthToken = %q", cfg.AuthToken)
+	}
+}
+
+func TestTokenRejectsBadUsage(t *testing.T) {
+	withConfigFile(t)
+	if err := runToken(nil); err == nil {
+		t.Fatal("expected usage error")
+	}
+	if err := runToken([]string{"a", "b"}); err == nil {
+		t.Fatal("expected usage error")
+	}
+}
+
+func TestDefaultServerSetAndClear(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runServersAdd([]string{"prod", "x.example", "443"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDefaultServer([]string{"prod"}); err != nil {
+		t.Fatal(err)
+	}
+	if loadOrDie(t, path).DefaultServer != "prod" {
+		t.Fatal("default_server not set")
+	}
+	if err := runDefaultServer(nil); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadOrDie(t, path).DefaultServer; got != "" {
+		t.Fatalf("expected cleared default_server, got %q", got)
+	}
+}
+
+func TestDefaultServerRequiresKnownName(t *testing.T) {
+	withConfigFile(t)
+	if err := runDefaultServer([]string{"nope"}); err == nil {
+		t.Fatal("expected error for unknown server")
+	}
+}
+
+func TestDefaultDomainSetAndClear(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runDefaultDomain([]string{"whitelabel.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	if d := loadOrDie(t, path).DefaultDomain; d == nil || *d != "whitelabel.example.com" {
+		t.Fatalf("default_domain not set: %v", d)
+	}
+	if err := runDefaultDomain(nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := loadOrDie(t, path).DefaultDomain; d != nil {
+		t.Fatalf("expected nil, got %q", *d)
+	}
+}
+
+func TestServersAddValidatesPort(t *testing.T) {
+	withConfigFile(t)
+	for _, p := range []string{"0", "65536", "notaport", "-1"} {
+		if err := runServersAdd([]string{"x", "h", p}); err == nil {
+			t.Errorf("expected error for port %q", p)
+		}
+	}
+}
+
+func TestServersRmClearsDefaultServer(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runServersAdd([]string{"prod", "x.example", "443"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDefaultServer([]string{"prod"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersRm([]string{"prod"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := loadOrDie(t, path)
+	if _, ok := cfg.Servers["prod"]; ok {
+		t.Error("prod still in servers map")
+	}
+	if cfg.DefaultServer != "" {
+		t.Errorf("default_server not cleared: %q", cfg.DefaultServer)
+	}
+}
+
+func TestServersRmUnknownErrors(t *testing.T) {
+	withConfigFile(t)
+	if err := runServersRm([]string{"nope"}); err == nil {
+		t.Fatal("expected error for unknown server")
+	}
+}
+
+// TestPHPRoundTripPreservesShape exercises the corner of the lookup that
+// matters most for backwards compat: a user already on `config.php` should
+// see their mutation land in PHP (not silently get a new YAML file).
+func TestPHPMutationRoundTrips(t *testing.T) {
+	dir := t.TempDir()
+	phpPath := filepath.Join(dir, "config.php")
+	if err := os.WriteFile(phpPath, config.DefaultPHPSource(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPOSE_CONFIG_FILE", phpPath)
+
+	if err := runToken([]string{"php-token"}); err != nil {
+		t.Fatal(err)
+	}
+	// Reload through the PHP parser — proves the writer still produces
+	// a tier-1 literal PHP file.
+	cfg, err := config.LoadFile(phpPath, config.FormatPHP)
+	if err != nil {
+		t.Fatalf("re-parse PHP: %v", err)
+	}
+	if cfg.AuthToken != "php-token" {
+		t.Fatalf("AuthToken = %q", cfg.AuthToken)
+	}
+}
+
+func TestMigrateConfigPHPToYAML(t *testing.T) {
+	dir := t.TempDir()
+	phpPath := filepath.Join(dir, "config.php")
+	if err := os.WriteFile(phpPath, config.DefaultPHPSource(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPOSE_CONFIG_FILE", phpPath)
+
+	if err := runMigrateConfig(nil); err != nil {
+		t.Fatal(err)
+	}
+	yamlPath := strings.TrimSuffix(phpPath, ".php") + ".yaml"
+	if _, err := os.Stat(yamlPath); err != nil {
+		t.Fatalf("yaml file not written: %v", err)
+	}
+	// PHP must still be on disk.
+	if _, err := os.Stat(phpPath); err != nil {
+		t.Errorf("PHP file should be preserved: %v", err)
+	}
+	// Re-migrating without -force must error.
+	if err := runMigrateConfig(nil); err == nil {
+		t.Error("expected error when YAML already exists without -force")
+	}
+	if err := runMigrateConfig([]string{"-force"}); err != nil {
+		t.Errorf("-force should overwrite: %v", err)
+	}
+}

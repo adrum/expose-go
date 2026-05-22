@@ -1,0 +1,273 @@
+package main
+
+import (
+	"errors"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strconv"
+
+	"github.com/adrum/expose-go/internal/config"
+)
+
+// loadOrDefault returns the active config and the path the next save should
+// land at. Three cases:
+//   - A config file exists → load it; save back to the same path.
+//   - $EXPOSE_CONFIG_FILE points at a missing file → defaults; save there.
+//   - No file anywhere → defaults; save to ~/.expose/config.yaml.
+func loadOrDefault() (config.Config, config.Located, string, error) {
+	cfg, loc, err := config.Load()
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			if explicit := os.Getenv("EXPOSE_CONFIG_FILE"); explicit != "" {
+				if config.FormatFromPath(explicit) == config.FormatUnknown {
+					return config.Config{}, config.Located{}, "",
+						fmt.Errorf("EXPOSE_CONFIG_FILE=%q has unsupported extension; use .yaml, .yml, or .php", explicit)
+				}
+				return config.Default(), config.Located{}, explicit, nil
+			}
+		}
+		return config.Config{}, config.Located{}, "", err
+	}
+	if loc.Path != "" {
+		return cfg, loc, loc.Path, nil
+	}
+	home := homeDir()
+	if home == "" {
+		return cfg, loc, "", errors.New("cannot determine home directory; set EXPOSE_CONFIG_FILE")
+	}
+	return cfg, loc, filepath.Join(home, ".expose", "config.yaml"), nil
+}
+
+// saveTo persists cfg to the given path, honoring the path's extension to
+// pick the writer. The path's directory is created if missing.
+func saveTo(path string, cfg config.Config) error {
+	if err := config.Save(path, cfg); err != nil {
+		return fmt.Errorf("save %s: %w", path, err)
+	}
+	return nil
+}
+
+func runToken(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: expose token <new-token>")
+	}
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	cfg.AuthToken = args[0]
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Println("wrote auth_token to", path)
+	return nil
+}
+
+func runDefaultServer(args []string) error {
+	if len(args) > 1 {
+		return errors.New("usage: expose default-server [<name>]")
+	}
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	if len(args) == 0 {
+		cfg.DefaultServer = ""
+		if err := saveTo(path, cfg); err != nil {
+			return err
+		}
+		fmt.Println("cleared default_server in", path)
+		return nil
+	}
+	name := args[0]
+	if _, ok := cfg.Servers[name]; !ok {
+		return fmt.Errorf("server %q is not in the servers map; add it first with `expose servers add %s <host> <port>`", name, name)
+	}
+	cfg.DefaultServer = name
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("set default_server=%s in %s\n", name, path)
+	return nil
+}
+
+func runDefaultDomain(args []string) error {
+	if len(args) > 1 {
+		return errors.New("usage: expose default-domain [<domain>]")
+	}
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	if len(args) == 0 {
+		cfg.DefaultDomain = nil
+		if err := saveTo(path, cfg); err != nil {
+			return err
+		}
+		fmt.Println("cleared default_domain in", path)
+		return nil
+	}
+	dom := args[0]
+	cfg.DefaultDomain = &dom
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("set default_domain=%s in %s\n", dom, path)
+	return nil
+}
+
+func runServers(args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: expose servers <add|rm|list> ...")
+	}
+	switch args[0] {
+	case "add":
+		return runServersAdd(args[1:])
+	case "rm", "remove", "delete":
+		return runServersRm(args[1:])
+	case "list", "ls":
+		return runServersList(args[1:])
+	default:
+		return fmt.Errorf("unknown `servers` subcommand %q", args[0])
+	}
+}
+
+func runServersAdd(args []string) error {
+	if len(args) != 3 {
+		return errors.New("usage: expose servers add <name> <host> <port>")
+	}
+	name, host, portStr := args[0], args[1], args[2]
+	port, err := strconv.Atoi(portStr)
+	if err != nil || port <= 0 || port > 65535 {
+		return fmt.Errorf("port must be 1-65535, got %q", portStr)
+	}
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	if cfg.Servers == nil {
+		cfg.Servers = map[string]config.ServerSpec{}
+	}
+	cfg.Servers[name] = config.ServerSpec{Host: host, Port: port}
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("added server %s=%s:%d in %s\n", name, host, port, path)
+	return nil
+}
+
+func runServersRm(args []string) error {
+	if len(args) != 1 {
+		return errors.New("usage: expose servers rm <name>")
+	}
+	name := args[0]
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	if _, ok := cfg.Servers[name]; !ok {
+		return fmt.Errorf("no server named %q", name)
+	}
+	delete(cfg.Servers, name)
+	if cfg.DefaultServer == name {
+		cfg.DefaultServer = ""
+		fmt.Println("note: cleared default_server because it referenced the removed server")
+	}
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("removed server %s from %s\n", name, path)
+	return nil
+}
+
+func runServersList(_ []string) error {
+	cfg, _, _, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	if len(cfg.Servers) == 0 {
+		fmt.Println("(no servers configured)")
+		return nil
+	}
+	for _, name := range sortedKeys(cfg.Servers) {
+		s := cfg.Servers[name]
+		marker := "  "
+		if name == cfg.DefaultServer {
+			marker = "* "
+		}
+		fmt.Printf("%s%s  %s:%d\n", marker, name, s.Host, s.Port)
+	}
+	return nil
+}
+
+func runConfigShow(_ []string) error {
+	cfg, loc, _, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	src := loc.Path
+	if src == "" {
+		src = "(compiled-in defaults)"
+	}
+	out, err := config.EncodeYAML(cfg)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(os.Stderr, "# source: %s\n", src)
+	os.Stdout.Write(out)
+	return nil
+}
+
+// runMigrateConfig reads any-format config and writes a YAML sibling.
+// Existing PHP files are preserved on disk; YAML wins on next read per
+// docs/client-config.md §2.
+func runMigrateConfig(args []string) error {
+	fs := flag.NewFlagSet("migrate-config", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	force := fs.Bool("force", false, "overwrite an existing YAML file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	cfg, loc, _, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	if loc.Path == "" {
+		return errors.New("no config file found to migrate; nothing to do")
+	}
+	if loc.Format == config.FormatYAML {
+		return errors.New("already YAML; nothing to migrate")
+	}
+	yamlPath := loc.Path[:len(loc.Path)-len(filepath.Ext(loc.Path))] + ".yaml"
+	if _, statErr := os.Stat(yamlPath); statErr == nil && !*force {
+		return fmt.Errorf("%s already exists; pass -force to overwrite", yamlPath)
+	}
+	if err := config.SaveFormat(yamlPath, cfg, config.FormatYAML); err != nil {
+		return err
+	}
+	fmt.Printf("wrote %s (preserving %s; YAML will win on next run)\n", yamlPath, loc.Path)
+	return nil
+}
+
+func sortedKeys[V any](m map[string]V) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func homeDir() string {
+	if h, err := os.UserHomeDir(); err == nil && h != "" {
+		return h
+	}
+	if runtime.GOOS == "windows" {
+		return os.Getenv("USERPROFILE")
+	}
+	return os.Getenv("HOME")
+}

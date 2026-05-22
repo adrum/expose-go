@@ -3,9 +3,9 @@
 //
 // Usage:
 //
-//	expose [flags] <local-host>
+//	expose <subcommand> [args]   # token, default-server, default-domain, servers, config, migrate-config, version
+//	expose [flags] <local-host>  # implicit "share" — opens a tunnel
 //
-// where <local-host> is the host:port of the service to expose, e.g. 127.0.0.1:3000.
 // See docs/protocol.md and docs/client-config.md for the wire and config contracts.
 package main
 
@@ -30,14 +30,63 @@ import (
 var Version = "dev"
 
 func main() {
-	if err := run(os.Args[1:]); err != nil {
+	if err := dispatch(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "expose: "+err.Error())
 		os.Exit(1)
 	}
 }
 
-func run(args []string) error {
-	fs := flag.NewFlagSet("expose", flag.ContinueOnError)
+// dispatch routes to a subcommand handler or the implicit share flow.
+//
+// A token starts a subcommand when it matches a known verb. Everything
+// else — including flag-prefixed args — falls through to share so the
+// long-standing `expose [flags] <host>` invocation keeps working.
+func dispatch(args []string) error {
+	if len(args) == 0 {
+		return runShare(args)
+	}
+	switch args[0] {
+	case "share":
+		return runShare(args[1:])
+	case "token":
+		return runToken(args[1:])
+	case "default-server":
+		return runDefaultServer(args[1:])
+	case "default-domain":
+		return runDefaultDomain(args[1:])
+	case "servers":
+		return runServers(args[1:])
+	case "config":
+		return runConfigShow(args[1:])
+	case "migrate-config":
+		return runMigrateConfig(args[1:])
+	case "version", "--version", "-version":
+		fmt.Println("expose", Version)
+		return nil
+	case "help", "--help", "-help", "-h":
+		printRootUsage()
+		return nil
+	default:
+		return runShare(args)
+	}
+}
+
+func printRootUsage() {
+	fmt.Fprintln(os.Stderr, `usage:
+  expose share [flags] <local-host>     open a tunnel (default when no subcommand matches)
+  expose token <new-token>              persist a new auth token
+  expose default-server [<name>]        set (or clear) the default server
+  expose default-domain [<domain>]      set (or clear) the default custom domain
+  expose servers add <name> <host> <port>
+  expose servers rm  <name>
+  expose servers list
+  expose config                         print the resolved config
+  expose migrate-config                 convert a PHP config to YAML alongside it
+  expose version`)
+}
+
+func runShare(args []string) error {
+	fs := flag.NewFlagSet("expose share", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
 		server     = fs.String("server", "", "expose-server URL (e.g. ws://localhost:8080) or named server from config")
@@ -45,18 +94,13 @@ func run(args []string) error {
 		subdomain  = fs.String("subdomain", "", "requested subdomain")
 		serverHost = fs.String("server-host", "", "custom server_host (Pro whitelabel)")
 		quiet      = fs.Bool("quiet", false, "suppress informational log output")
-		showVer    = fs.Bool("version", false, "print version and exit")
 	)
 	fs.Usage = func() {
-		fmt.Fprintf(fs.Output(), "usage: expose [flags] <local-host>\n\nflags:\n")
+		fmt.Fprintf(fs.Output(), "usage: expose share [flags] <local-host>\n\nflags:\n")
 		fs.PrintDefaults()
 	}
 	if err := fs.Parse(args); err != nil {
 		return err
-	}
-	if *showVer {
-		fmt.Println("expose", Version)
-		return nil
 	}
 	if fs.NArg() != 1 {
 		fs.Usage()
@@ -66,8 +110,6 @@ func run(args []string) error {
 
 	cfg, loc, err := config.Load()
 	if err != nil {
-		// A malformed user config should not stop the binary from running
-		// with explicit flags — warn and fall through to defaults.
 		fmt.Fprintf(os.Stderr, "expose: warning: ignoring %s: %v\n", loc.Path, err)
 		cfg = config.Default()
 	}
@@ -153,7 +195,6 @@ func resolveServer(flagVal string, cfg config.Config) (string, error) {
 	if _, _, err := net.SplitHostPort(flagVal); err == nil {
 		return "ws://" + flagVal, nil
 	}
-	// Try named-server lookup.
 	if spec, ok := cfg.Servers[flagVal]; ok {
 		return serverSpecURL(spec), nil
 	}
@@ -181,7 +222,6 @@ func normalizeUpstream(s string) string {
 		return "127.0.0.1" + s
 	}
 	if !strings.Contains(s, ":") {
-		// Bare hostname, default to port 80.
 		return s + ":80"
 	}
 	return s
