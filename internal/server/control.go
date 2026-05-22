@@ -16,6 +16,9 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"slices"
+	"strings"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -40,8 +43,31 @@ type ControlOptions struct {
 	// Registry is the shared in-memory registry. Required.
 	Registry *Registry
 
+	// ValidateAuthTokens enforces the docs/protocol.md §4.2 token check: the
+	// dial-time ?authToken= value is looked up in Users; missing or unknown
+	// tokens fatal out with authenticationFailed. When false, every
+	// connection is bound to the AnonymousUser regardless of token value.
+	ValidateAuthTokens bool
+
+	// Users is consulted when ValidateAuthTokens is true. Required in that
+	// mode; ignored otherwise.
+	Users UserStore
+
+	// ReservedSubdomains are blocked from being claimed. A client requesting
+	// a reserved subdomain receives subdomainTaken and the connection closes.
+	// Comparison is case-insensitive.
+	ReservedSubdomains []string
+
 	// Logger receives diagnostic messages. nil disables logging.
 	Logger *log.Logger
+}
+
+// AuthRequest carries per-connection information from the HTTP upgrade that
+// the control handshake needs — currently the auth token from ?authToken=
+// and the client version from ?version=.
+type AuthRequest struct {
+	AuthToken     string
+	ClientVersion string
 }
 
 func (o *ControlOptions) logf(format string, args ...any) {
@@ -59,6 +85,9 @@ func ControlHandler(opts ControlOptions) http.Handler {
 	if opts.Registry == nil {
 		panic("server: ControlHandler requires a non-nil Registry")
 	}
+	if opts.ValidateAuthTokens && opts.Users == nil {
+		panic("server: ControlHandler with ValidateAuthTokens requires a non-nil Users store")
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("X-Expose-Control") != "enabled" {
 			http.NotFound(w, r)
@@ -73,8 +102,12 @@ func ControlHandler(opts ControlOptions) http.Handler {
 		}
 		defer ws.Close(websocket.StatusInternalError, "handler exiting")
 
+		auth := AuthRequest{
+			AuthToken:     r.URL.Query().Get("authToken"),
+			ClientVersion: r.URL.Query().Get("version"),
+		}
 		conn := protocol.NewConn(wstransport.Wrap(ws))
-		if err := HandleControl(r.Context(), conn, opts); err != nil {
+		if err := HandleControl(r.Context(), conn, auth, opts); err != nil {
 			opts.logf("control: %v", err)
 		}
 	})
@@ -83,14 +116,14 @@ func ControlHandler(opts ControlOptions) http.Handler {
 // HandleControl runs the server side of the control-channel state machine
 // on an established protocol.Conn. Exposed for tests that drive it with an
 // in-memory transport.
-func HandleControl(ctx context.Context, conn *protocol.Conn, opts ControlOptions) error {
+func HandleControl(ctx context.Context, conn *protocol.Conn, auth AuthRequest, opts ControlOptions) error {
 	env, err := conn.ReadEvent(ctx)
 	if err != nil {
 		return fmt.Errorf("read first event: %w", err)
 	}
 	switch env.Event {
 	case protocol.EventAuthenticate:
-		return runAuthenticatedSession(ctx, conn, env, opts)
+		return runAuthenticatedSession(ctx, conn, env, auth, opts)
 	case protocol.EventRegisterProxy:
 		return runProxyConnection(ctx, conn, env, opts)
 	case protocol.EventRegisterTCPProxy:
@@ -104,13 +137,27 @@ func HandleControl(ctx context.Context, conn *protocol.Conn, opts ControlOptions
 // client sends authenticate until it disconnects. After replying with
 // authenticated it registers the site and blocks reading events; the
 // connection lives for the duration of the tunnel.
-func runAuthenticatedSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions) error {
+func runAuthenticatedSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, auth AuthRequest, opts ControlOptions) error {
 	var probe struct {
 		Type string `json:"type"`
 	}
 	if err := protocol.DecodeAs(env, &probe); err != nil {
 		return fmt.Errorf("decode authenticate.type: %w", err)
 	}
+
+	user, err := resolveUser(auth, opts)
+	if err != nil {
+		return fail(ctx, conn, err.Error())
+	}
+	if !user.CooldownEndsAt.IsZero() && time.Now().Before(user.CooldownEndsAt) {
+		return fail(ctx, conn, "connection_cooldown_active")
+	}
+	if user.MaxConnections > 0 {
+		if opts.Registry.CountForUser(user.ID) >= user.MaxConnections {
+			return fail(ctx, conn, "maximum_connection_count")
+		}
+	}
+
 	clientID, err := newClientID()
 	if err != nil {
 		return fmt.Errorf("generate client id: %w", err)
@@ -119,25 +166,61 @@ func runAuthenticatedSession(ctx context.Context, conn *protocol.Conn, env proto
 
 	switch probe.Type {
 	case protocol.TunnelHTTP:
-		return runHTTPSession(ctx, conn, env, opts, clientID)
+		return runHTTPSession(ctx, conn, env, opts, user, clientID)
 	case protocol.TunnelTCP:
+		if !user.CanShareTCPPorts {
+			return fail(ctx, conn, "tcp_port_sharing_unauthorized")
+		}
 		return fail(ctx, conn, "TCP port sharing is not yet implemented by this server")
 	default:
 		return fail(ctx, conn, fmt.Sprintf("unsupported tunnel type %q", probe.Type))
 	}
 }
 
-func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions, clientID string) error {
+// resolveUser looks up the dial-time auth token according to ValidateAuthTokens.
+func resolveUser(auth AuthRequest, opts ControlOptions) (*User, error) {
+	if !opts.ValidateAuthTokens {
+		return AnonymousUser, nil
+	}
+	if opts.Users == nil {
+		return nil, errors.New("server_misconfigured")
+	}
+	u, err := opts.Users.FindByToken(auth.AuthToken)
+	if err != nil {
+		return nil, errors.New("invalid_auth_token")
+	}
+	return u, nil
+}
+
+func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions, user *User, clientID string) error {
 	var req protocol.AuthenticateHTTP
 	if err := protocol.DecodeAs(env, &req); err != nil {
 		return fmt.Errorf("decode authenticate(http): %w", err)
 	}
 
+	// Custom-domain ownership (docs/protocol.md §5.1.1). The domains table
+	// is not yet modelled; CanSpecifyDomains is the coarse gate for now.
 	serverHost := req.ServerHost
-	if serverHost == "" {
+	switch {
+	case serverHost == "":
 		serverHost = opts.Hostname
+	case serverHost != opts.Hostname && !user.CanSpecifyDomains:
+		return fail(ctx, conn, "custom_domain_unauthorized")
 	}
+
+	// Custom-subdomain authorization (§5.1.2). The PHP server emits a
+	// non-fatal `error` event then proceeds with a random subdomain.
 	subdomain := req.Subdomain
+	if subdomain != "" && !user.CanSpecifySubdomains {
+		_ = conn.SendEvent(ctx, protocol.EventError, protocol.Message{Message: "custom_subdomain_unauthorized"})
+		subdomain = ""
+	}
+	if subdomain != "" && isReserved(subdomain, opts.ReservedSubdomains) {
+		_ = conn.SendEvent(ctx, protocol.EventSubdomainTaken, protocol.Message{
+			Message: fmt.Sprintf("subdomain %q is reserved", subdomain),
+		})
+		return fmt.Errorf("subdomain reserved: %q", subdomain)
+	}
 	if subdomain == "" {
 		s, err := randomSubdomain()
 		if err != nil {
@@ -151,6 +234,7 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 		Host:       req.Host,
 		ServerHost: serverHost,
 		ClientID:   clientID,
+		UserID:     user.ID,
 		Control:    conn,
 	}
 	if err := opts.Registry.AddSite(site); err != nil {
@@ -168,13 +252,18 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 		Message:    opts.WelcomeMessage,
 		Subdomain:  subdomain,
 		ServerHost: serverHost,
-		User:       protocol.AuthenticatedUser{ID: 0},
-		ClientID:   clientID,
+		User: protocol.AuthenticatedUser{
+			ID:                   user.ID,
+			CanSpecifySubdomains: boolToInt(user.CanSpecifySubdomains),
+			CanSpecifyDomains:    boolToInt(user.CanSpecifyDomains),
+			CanShareTCPPorts:     boolToInt(user.CanShareTCPPorts),
+		},
+		ClientID: clientID,
 	}
 	if err := conn.SendEvent(ctx, protocol.EventAuthenticated, reply); err != nil {
 		return fmt.Errorf("send authenticated: %w", err)
 	}
-	opts.logf("control: session up subdomain=%q client_id=%s", subdomain, clientID)
+	opts.logf("control: session up subdomain=%q user_id=%d client_id=%s", subdomain, user.ID, clientID)
 
 	// Steady state: there are currently no client→server steady-state events
 	// (pong is vestigial; see protocol.md §12). Block reading until the
@@ -280,6 +369,18 @@ func randomSubdomain() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+func isReserved(subdomain string, reserved []string) bool {
+	s := strings.ToLower(subdomain)
+	return slices.ContainsFunc(reserved, func(r string) bool { return strings.EqualFold(r, s) })
 }
 
 func newRequestID() (string, error) {

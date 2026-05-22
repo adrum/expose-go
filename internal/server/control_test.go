@@ -63,7 +63,7 @@ func TestHandleControlHTTPAuthenticate(t *testing.T) {
 		})}},
 	}
 	conn := protocol.NewConn(tr)
-	if err := HandleControl(context.Background(), conn, ControlOptions{
+	if err := HandleControl(context.Background(), conn, AuthRequest{}, ControlOptions{
 		Hostname:       "expose.example.com",
 		WelcomeMessage: "Welcome.",
 		Registry:       NewRegistry(),
@@ -106,7 +106,7 @@ func TestHandleControlGeneratesSubdomainWhenOmitted(t *testing.T) {
 		})}},
 	}
 	conn := protocol.NewConn(tr)
-	if err := HandleControl(context.Background(), conn, ControlOptions{Hostname: "h", Registry: NewRegistry()}); err != nil {
+	if err := HandleControl(context.Background(), conn, AuthRequest{}, ControlOptions{Hostname: "h", Registry: NewRegistry()}); err != nil {
 		t.Fatal(err)
 	}
 	env, _ := protocol.Decode(tr.tx[0].data)
@@ -124,7 +124,7 @@ func TestHandleControlRejectsTCPForNow(t *testing.T) {
 		})}},
 	}
 	conn := protocol.NewConn(tr)
-	err := HandleControl(context.Background(), conn, ControlOptions{Hostname: "h", Registry: NewRegistry()})
+	err := HandleControl(context.Background(), conn, AuthRequest{}, ControlOptions{Hostname: "h", Registry: NewRegistry()})
 	if err == nil {
 		t.Fatal("expected error for unsupported TCP")
 	}
@@ -142,7 +142,7 @@ func TestHandleControlRejectsUnexpectedFirstEvent(t *testing.T) {
 		rx: []frame{{protocol.FrameText, mustEncode(t, protocol.EventPong, struct{}{})}},
 	}
 	conn := protocol.NewConn(tr)
-	if err := HandleControl(context.Background(), conn, ControlOptions{Registry: NewRegistry()}); err == nil {
+	if err := HandleControl(context.Background(), conn, AuthRequest{}, ControlOptions{Registry: NewRegistry()}); err == nil {
 		t.Fatal("expected error")
 	}
 	if len(tr.tx) != 1 {
