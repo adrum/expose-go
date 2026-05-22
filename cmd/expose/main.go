@@ -1,15 +1,192 @@
 // Command expose is the tunnel client — it opens a control connection to an
 // expose-server and forwards traffic to a local upstream.
 //
-// See docs/protocol.md and docs/client-config.md for the wire and config
-// contracts this binary must satisfy.
+// Usage:
+//
+//	expose [flags] <local-host>
+//
+// where <local-host> is the host:port of the service to expose, e.g. 127.0.0.1:3000.
+// See docs/protocol.md and docs/client-config.md for the wire and config contracts.
 package main
 
-import "fmt"
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"syscall"
+
+	"github.com/adrum/expose-go/internal/client"
+	"github.com/adrum/expose-go/internal/config"
+)
 
 // Version is injected at build time via -ldflags "-X main.Version=...".
 var Version = "dev"
 
 func main() {
-	fmt.Printf("expose %s\n", Version)
+	if err := run(os.Args[1:]); err != nil {
+		fmt.Fprintln(os.Stderr, "expose: "+err.Error())
+		os.Exit(1)
+	}
 }
+
+func run(args []string) error {
+	fs := flag.NewFlagSet("expose", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		server     = fs.String("server", "", "expose-server URL (e.g. ws://localhost:8080) or named server from config")
+		token      = fs.String("token", "", "auth token (defaults to config)")
+		subdomain  = fs.String("subdomain", "", "requested subdomain")
+		serverHost = fs.String("server-host", "", "custom server_host (Pro whitelabel)")
+		quiet      = fs.Bool("quiet", false, "suppress informational log output")
+		showVer    = fs.Bool("version", false, "print version and exit")
+	)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "usage: expose [flags] <local-host>\n\nflags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *showVer {
+		fmt.Println("expose", Version)
+		return nil
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return errors.New("exactly one positional argument is required (local host)")
+	}
+	upstream := normalizeUpstream(fs.Arg(0))
+
+	cfg, loc, err := config.Load()
+	if err != nil {
+		// A malformed user config should not stop the binary from running
+		// with explicit flags — warn and fall through to defaults.
+		fmt.Fprintf(os.Stderr, "expose: warning: ignoring %s: %v\n", loc.Path, err)
+		cfg = config.Default()
+	}
+
+	resolvedToken := *token
+	if resolvedToken == "" {
+		resolvedToken = cfg.AuthToken
+	}
+	serverURL, err := resolveServer(*server, cfg)
+	if err != nil {
+		return err
+	}
+
+	logger := log.New(os.Stderr, "[expose] ", log.LstdFlags)
+	if *quiet {
+		logger = log.New(os.Stderr, "", 0)
+		logger.SetOutput(devNull{})
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, client.Options{
+		ServerURL:  serverURL,
+		AuthToken:  resolvedToken,
+		Version:    Version,
+		Upstream:   upstream,
+		Subdomain:  *subdomain,
+		ServerHost: *serverHost,
+		Logger:     logger,
+	})
+	if err != nil {
+		var fatal *client.FatalError
+		if errors.As(err, &fatal) {
+			return fmt.Errorf("server refused connection (%s): %s", fatal.Event, fatal.Message)
+		}
+		return err
+	}
+	defer sess.Close()
+
+	info := sess.Info()
+	host := info.ServerHost
+	if host == "" {
+		host = "<server>"
+	}
+	if !*quiet {
+		fmt.Printf("expose %s — forwarding https://%s.%s -> http://%s\n", Version, info.Subdomain, host, upstream)
+		if info.Message != "" {
+			fmt.Println(info.Message)
+		}
+	}
+
+	if err := sess.Run(ctx); err != nil {
+		var fatal *client.FatalError
+		if errors.As(err, &fatal) {
+			return fmt.Errorf("server closed connection (%s): %s", fatal.Event, fatal.Message)
+		}
+		return err
+	}
+	return nil
+}
+
+// resolveServer turns the -server flag and config into a URL the client
+// package understands. Precedence:
+//  1. -server is a URL → use as-is.
+//  2. -server is "host:port" → wrap as ws://...
+//  3. -server is a named server from cfg.Servers → build from host:port.
+//  4. -server is empty → use cfg.Servers[cfg.DefaultServer].
+func resolveServer(flagVal string, cfg config.Config) (string, error) {
+	if flagVal == "" {
+		if cfg.DefaultServer == "" {
+			return "", errors.New("no -server flag and no default_server in config")
+		}
+		spec, ok := cfg.Servers[cfg.DefaultServer]
+		if !ok {
+			return "", fmt.Errorf("default_server %q not in servers map; consider --server=ws://host:port", cfg.DefaultServer)
+		}
+		return serverSpecURL(spec), nil
+	}
+	if strings.Contains(flagVal, "://") {
+		return flagVal, nil
+	}
+	if _, _, err := net.SplitHostPort(flagVal); err == nil {
+		return "ws://" + flagVal, nil
+	}
+	// Try named-server lookup.
+	if spec, ok := cfg.Servers[flagVal]; ok {
+		return serverSpecURL(spec), nil
+	}
+	return "", fmt.Errorf("server %q is neither a URL, host:port, nor a configured server name", flagVal)
+}
+
+func serverSpecURL(spec config.ServerSpec) string {
+	scheme := "ws"
+	if spec.Port == 443 {
+		scheme = "wss"
+	}
+	return scheme + "://" + net.JoinHostPort(spec.Host, strconv.Itoa(spec.Port))
+}
+
+// normalizeUpstream accepts forms like "3000", ":3000", "localhost:3000",
+// "127.0.0.1:3000" and returns a host:port string suitable for http.Client.
+func normalizeUpstream(s string) string {
+	if s == "" {
+		return ""
+	}
+	if _, err := strconv.Atoi(s); err == nil {
+		return "127.0.0.1:" + s
+	}
+	if strings.HasPrefix(s, ":") {
+		return "127.0.0.1" + s
+	}
+	if !strings.Contains(s, ":") {
+		// Bare hostname, default to port 80.
+		return s + ":80"
+	}
+	return s
+}
+
+type devNull struct{}
+
+func (devNull) Write(p []byte) (int, error) { return len(p), nil }
