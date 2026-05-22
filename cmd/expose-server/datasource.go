@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
 	"strings"
 
 	"github.com/adrum/expose-go/internal/admin"
@@ -58,6 +61,7 @@ func (a *adminDataSource) Users(query string, page, perPage int) ([]admin.User, 
 			Name:                 u.Name,
 			AuthToken:            u.Token,
 			CanSpecifySubdomains: u.CanSpecifySubdomains,
+			CanSpecifyDomains:    u.CanSpecifyDomains,
 			CanShareTcpPorts:     u.CanShareTCPPorts,
 			MaxConnections:       u.MaxConnections,
 			// created_at is not yet surfaced through the typed User; fill
@@ -101,6 +105,47 @@ func (a *adminDataSource) DeleteUser(id int) bool {
 		return false
 	}
 	return ok
+}
+
+func (a *adminDataSource) CreateUser(input admin.CreateUserInput) (admin.User, error) {
+	if a.store == nil {
+		return admin.User{}, fmt.Errorf("no user store configured")
+	}
+	token, err := generateToken()
+	if err != nil {
+		return admin.User{}, err
+	}
+	id, err := a.store.AddUser(&server.User{
+		Name:                 input.Name,
+		Token:                token,
+		CanSpecifySubdomains: input.CanSpecifySubdomains,
+		CanSpecifyDomains:    input.CanSpecifyDomains,
+		CanShareTCPPorts:     input.CanShareTcpPorts,
+		MaxConnections:       input.MaxConnections,
+	})
+	if err != nil {
+		return admin.User{}, err
+	}
+	return admin.User{
+		ID:                   int(id),
+		Name:                 input.Name,
+		AuthToken:            token,
+		CanSpecifySubdomains: input.CanSpecifySubdomains,
+		CanSpecifyDomains:    input.CanSpecifyDomains,
+		CanShareTcpPorts:     input.CanShareTcpPorts,
+		MaxConnections:       input.MaxConnections,
+	}, nil
+}
+
+// generateToken returns 16 random bytes as a 32-char hex string. The token
+// is the operator's only credential, so the value never leaves this binary
+// unless the operator copies it from the dashboard's one-shot flash.
+func generateToken() (string, error) {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b[:]), nil
 }
 
 // listAll fetches every user once. Pagination happens in-memory above;
