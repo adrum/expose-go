@@ -120,6 +120,48 @@ func (f *FakeDataSource) DeleteUser(id int) bool {
 	return false
 }
 
+func (f *FakeDataSource) GetUser(id int) (User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, u := range f.users {
+		if u.ID == id {
+			return u, nil
+		}
+	}
+	return User{}, ErrNotFound
+}
+
+func (f *FakeDataSource) UpdateUser(id int, input UpdateUserInput) (User, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, u := range f.users {
+		if u.ID == id {
+			u.Name = input.Name
+			u.CanSpecifySubdomains = input.CanSpecifySubdomains
+			u.CanSpecifyDomains = input.CanSpecifyDomains
+			u.CanShareTcpPorts = input.CanShareTcpPorts
+			u.MaxConnections = input.MaxConnections
+			f.users[i] = u
+			return u, nil
+		}
+	}
+	return User{}, ErrNotFound
+}
+
+func (f *FakeDataSource) RegenerateUserToken(id int) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for i, u := range f.users {
+		if u.ID == id {
+			newTok := fmt.Sprintf("fake-rotated-%08d-%d", id, time.Now().UnixNano())
+			u.AuthToken = newTok
+			f.users[i] = u
+			return newTok, nil
+		}
+	}
+	return "", ErrNotFound
+}
+
 func (f *FakeDataSource) CreateUser(input CreateUserInput) (User, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()

@@ -74,6 +74,7 @@
             <td class="px-4 py-3">{{ if .CanShareTcpPorts }}<span class="text-green-500">✓</span>{{ else }}<span class="text-gray-400">—</span>{{ end }}</td>
             <td class="px-4 py-3 text-gray-500 dark:text-gray-400">{{ if .CreatedAt.IsZero }}—{{ else }}{{ .CreatedAt.Format "Jan 2 2006" }}{{ end }}</td>
             <td class="px-4 py-3 text-right">
+                <a href="/users/{{ .ID }}/edit" class="text-xs text-gray-500 hover:text-primary mr-3">Edit</a>
                 <button hx-delete="/api/users/{{ .ID }}"
                         hx-confirm="Delete user {{ .Name }}?"
                         hx-target="closest tr"

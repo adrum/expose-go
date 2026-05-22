@@ -1,6 +1,12 @@
 package admin
 
-import "time"
+import (
+	"errors"
+	"time"
+)
+
+// ErrNotFound is returned by DataSource methods that look up a single row.
+var ErrNotFound = errors.New("admin: not found")
 
 // These types are placeholder shapes for the admin UI. They are deliberately
 // independent of the eventual tunnel/server data model — the UI will be
@@ -22,6 +28,17 @@ type User struct {
 // The DataSource is responsible for token generation so the admin layer
 // stays free of crypto concerns.
 type CreateUserInput struct {
+	Name                 string
+	CanSpecifySubdomains bool
+	CanSpecifyDomains    bool
+	CanShareTcpPorts     bool
+	MaxConnections       int
+}
+
+// UpdateUserInput is the editable subset of User. The token is intentionally
+// not here — rotating credentials is a separate, explicit action via
+// RegenerateUserToken.
+type UpdateUserInput struct {
 	Name                 string
 	CanSpecifySubdomains bool
 	CanSpecifyDomains    bool
@@ -62,6 +79,13 @@ type DataSource interface {
 	// returns the populated User (including the generated token, which is
 	// the only chance the operator has to copy it).
 	CreateUser(input CreateUserInput) (User, error)
+	// GetUser returns the user matching id, or ErrNotFound.
+	GetUser(id int) (User, error)
+	// UpdateUser writes the editable fields; token is not touched.
+	UpdateUser(id int, input UpdateUserInput) (User, error)
+	// RegenerateUserToken rotates the user's token and returns the new
+	// value so the dashboard can flash it once.
+	RegenerateUserToken(id int) (newToken string, err error)
 	Hostname() string
 }
 
