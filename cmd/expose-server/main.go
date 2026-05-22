@@ -7,7 +7,7 @@
 package main
 
 import (
-	"crypto/subtle"
+	"context"
 	"errors"
 	"flag"
 	"fmt"
@@ -15,8 +15,10 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/adrum/expose-go/internal/admin"
+	"github.com/adrum/expose-go/internal/adminauth"
 	"github.com/adrum/expose-go/internal/server"
 	"github.com/adrum/expose-go/internal/sqlstore"
 )
@@ -41,8 +43,13 @@ func run() error {
 		seedName    = flag.String("seed-name", "seed", "display name for the seeded user")
 		maxConns    = flag.Int("seed-max-connections", 0, "per-user active connection cap for the seeded user (0 = unlimited)")
 		reservedRaw = flag.String("reserved-subdomains", "", "comma-separated subdomains that clients cannot claim")
-		adminUser   = flag.String("admin-user", "", "if set with -admin-pass, require HTTP Basic auth on the admin dashboard")
-		adminPass   = flag.String("admin-pass", "", "see -admin-user")
+		adminUser     = flag.String("admin-user", "", "if set with -admin-pass, require HTTP Basic auth on the admin dashboard")
+		adminPass     = flag.String("admin-pass", "", "see -admin-user")
+		oidcIssuer    = flag.String("oidc-issuer", "", "if set, protect the admin with OIDC against this provider's issuer URL")
+		oidcClientID  = flag.String("oidc-client-id", "", "OIDC client id")
+		oidcSecret    = flag.String("oidc-client-secret", "", "OIDC client secret (optional for public clients)")
+		oidcRedirect  = flag.String("oidc-redirect-url", "", "Public URL of /auth/callback as the provider sees it")
+		oidcEmailsRaw = flag.String("oidc-allowed-emails", "", "comma-separated allowlist of emails permitted to admin (empty = any authenticated user)")
 	)
 	flag.Parse()
 
@@ -88,8 +95,32 @@ func run() error {
 	adminMux := http.NewServeMux()
 	admin.Mount(adminMux, newAdminDataSource(registry, store, *hostname, settings))
 	var adminHandler http.Handler = adminMux
-	if *adminUser != "" && *adminPass != "" {
-		adminHandler = basicAuth(adminMux, *adminUser, *adminPass)
+
+	switch {
+	case *oidcIssuer != "":
+		var allowed []string
+		for _, e := range strings.Split(*oidcEmailsRaw, ",") {
+			if e = strings.TrimSpace(e); e != "" {
+				allowed = append(allowed, e)
+			}
+		}
+		discoverCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		oa, err := adminauth.NewOIDC(discoverCtx, adminauth.OIDCOptions{
+			IssuerURL:     *oidcIssuer,
+			ClientID:      *oidcClientID,
+			ClientSecret:  *oidcSecret,
+			RedirectURL:   *oidcRedirect,
+			AllowedEmails: allowed,
+		})
+		cancel()
+		if err != nil {
+			return fmt.Errorf("oidc setup: %w", err)
+		}
+		oa.Mount(adminMux)
+		adminHandler = oa.Middleware(adminMux)
+		fmt.Printf("admin dashboard protected by OIDC (issuer=%s, %d allowed emails)\n", *oidcIssuer, len(allowed))
+	case *adminUser != "" && *adminPass != "":
+		adminHandler = adminauth.BasicAuth(adminMux, *adminUser, *adminPass, "expose-server admin")
 		fmt.Printf("admin dashboard protected by HTTP Basic (-admin-user=%s)\n", *adminUser)
 	}
 
@@ -126,23 +157,6 @@ func run() error {
 	fmt.Printf("expose-server %s — listening on %s (admin host: %s, db: %s, validate-tokens: %v)\n",
 		Version, *addr, *hostname, *dbPath, *validate)
 	return http.ListenAndServe(*addr, root)
-}
-
-// basicAuth wraps h with HTTP Basic authentication. Constant-time
-// comparison resists trivial timing oracles; the realm is fixed so the
-// browser keeps prompts grouped.
-func basicAuth(h http.Handler, wantUser, wantPass string) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		u, p, ok := r.BasicAuth()
-		userOK := subtle.ConstantTimeCompare([]byte(u), []byte(wantUser)) == 1
-		passOK := subtle.ConstantTimeCompare([]byte(p), []byte(wantPass)) == 1
-		if !ok || !userOK || !passOK {
-			w.Header().Set("WWW-Authenticate", `Basic realm="expose-server admin"`)
-			http.Error(w, "Unauthorized", http.StatusUnauthorized)
-			return
-		}
-		h.ServeHTTP(w, r)
-	})
 }
 
 func stripPort(host string) string {
