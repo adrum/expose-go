@@ -4,19 +4,22 @@ import (
 	"context"
 	"errors"
 	"io"
+	"sort"
 	"sync"
+	"time"
 
 	"github.com/adrum/expose-go/internal/protocol"
 )
 
 // Site is an active tunnel: one authenticated control WS, serving one subdomain.
 type Site struct {
-	Subdomain  string
-	Host       string // local upstream host as reported by the client (display only)
-	ServerHost string
-	ClientID   string
-	UserID     int // 0 for the AnonymousUser
-	Control    *protocol.Conn
+	Subdomain   string
+	Host        string // local upstream host as reported by the client (display only)
+	ServerHost  string
+	ClientID    string
+	UserID      int // 0 for the AnonymousUser
+	ConnectedAt time.Time
+	Control     *protocol.Conn
 }
 
 // Pending is a public HTTP request waiting for the client's proxy WS to
@@ -144,6 +147,35 @@ func (r *Registry) LookupSite(subdomain string) *Site {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	return r.sites[subdomain]
+}
+
+// Sites returns a snapshot of the currently active sites. The order is
+// stable across calls (sorted by subdomain) so admin listings don't shuffle
+// on every render.
+func (r *Registry) Sites() []*Site {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]*Site, 0, len(r.sites))
+	for _, s := range r.sites {
+		out = append(out, s)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Subdomain < out[j].Subdomain })
+	return out
+}
+
+// DisconnectSubdomain closes the control connection for the given subdomain,
+// which causes the session goroutine to exit and the site to be evicted
+// from the registry via the deferred RemoveSite. Returns true if a site
+// was found and closed.
+func (r *Registry) DisconnectSubdomain(subdomain string) bool {
+	r.mu.Lock()
+	site, ok := r.sites[subdomain]
+	r.mu.Unlock()
+	if !ok {
+		return false
+	}
+	_ = site.Control.Close()
+	return true
 }
 
 // AddPending registers a pending request. Returns an error if the request_id

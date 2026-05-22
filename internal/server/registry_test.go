@@ -19,6 +19,29 @@ func TestRegistryAddSiteRejectsDuplicate(t *testing.T) {
 	}
 }
 
+func TestRegistrySitesReturnsSortedSnapshot(t *testing.T) {
+	r := NewRegistry()
+	_ = r.AddSite(&Site{Subdomain: "zeta", ClientID: "c1"})
+	_ = r.AddSite(&Site{Subdomain: "alpha", ClientID: "c2"})
+	_ = r.AddSite(&Site{Subdomain: "mu", ClientID: "c3"})
+	got := r.Sites()
+	if len(got) != 3 {
+		t.Fatalf("Sites() returned %d entries", len(got))
+	}
+	if got[0].Subdomain != "alpha" || got[1].Subdomain != "mu" || got[2].Subdomain != "zeta" {
+		t.Fatalf("Sites() not sorted by subdomain: %#v", got)
+	}
+}
+
+func TestRegistryDisconnectSubdomain(t *testing.T) {
+	r := NewRegistry()
+	if r.DisconnectSubdomain("missing") {
+		t.Fatal("expected false for unknown subdomain")
+	}
+	// Real Control conns close on Close(); the fake transport in registry
+	// tests doesn't have one, so test only the lookup path here.
+}
+
 func TestRegistryRemoveSiteOnlyMatchingClient(t *testing.T) {
 	r := NewRegistry()
 	s := &Site{Subdomain: "abc", ClientID: "c1"}

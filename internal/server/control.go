@@ -230,12 +230,13 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 	}
 
 	site := &Site{
-		Subdomain:  subdomain,
-		Host:       req.Host,
-		ServerHost: serverHost,
-		ClientID:   clientID,
-		UserID:     user.ID,
-		Control:    conn,
+		Subdomain:   subdomain,
+		Host:        req.Host,
+		ServerHost:  serverHost,
+		ClientID:    clientID,
+		UserID:      user.ID,
+		ConnectedAt: time.Now(),
+		Control:     conn,
 	}
 	if err := opts.Registry.AddSite(site); err != nil {
 		if errors.Is(err, ErrSubdomainTaken) {
