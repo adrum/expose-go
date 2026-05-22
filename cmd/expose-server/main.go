@@ -79,8 +79,14 @@ func run() error {
 		}
 	}
 
+	settings := []admin.Setting{
+		{Label: "Hostname", Value: *hostname},
+		{Label: "Validate auth tokens", Value: fmt.Sprintf("%v", *validate)},
+		{Label: "Reserved subdomains", Value: strings.Join(reserved, ", ")},
+		{Label: "Database", Value: *dbPath},
+	}
 	adminMux := http.NewServeMux()
-	admin.Mount(adminMux, admin.NewFakeDataSource(*hostname))
+	admin.Mount(adminMux, newAdminDataSource(registry, store, *hostname, settings))
 	var adminHandler http.Handler = adminMux
 	if *adminUser != "" && *adminPass != "" {
 		adminHandler = basicAuth(adminMux, *adminUser, *adminPass)

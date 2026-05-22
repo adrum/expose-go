@@ -1,0 +1,118 @@
+package main
+
+import (
+	"strings"
+
+	"github.com/adrum/expose-go/internal/admin"
+	"github.com/adrum/expose-go/internal/server"
+	"github.com/adrum/expose-go/internal/sqlstore"
+)
+
+// adminDataSource adapts the live Registry + sqlstore.Store into the
+// interface the admin dashboard speaks. Sites come from the in-memory
+// Registry (only active tunnels are listed); users come from SQLite.
+type adminDataSource struct {
+	registry *server.Registry
+	store    *sqlstore.Store
+	hostname string
+	settings []admin.Setting
+}
+
+func newAdminDataSource(registry *server.Registry, store *sqlstore.Store, hostname string, settings []admin.Setting) *adminDataSource {
+	return &adminDataSource{registry: registry, store: store, hostname: hostname, settings: settings}
+}
+
+func (a *adminDataSource) Hostname() string { return a.hostname }
+
+func (a *adminDataSource) Sites(query string) []admin.Site {
+	live := a.registry.Sites()
+	tokenByUser := map[int]string{}
+	for _, u := range listAll(a.store) {
+		tokenByUser[u.ID] = u.Token
+	}
+	q := strings.ToLower(query)
+	out := make([]admin.Site, 0, len(live))
+	for _, s := range live {
+		ent := admin.Site{
+			ID:          s.Subdomain,
+			Subdomain:   s.Subdomain,
+			Host:        s.Host,
+			AuthToken:   tokenByUser[s.UserID],
+			ConnectedAt: s.ConnectedAt,
+		}
+		if q != "" && !strings.Contains(strings.ToLower(ent.Subdomain), q) && !strings.Contains(strings.ToLower(ent.AuthToken), q) {
+			continue
+		}
+		out = append(out, ent)
+	}
+	return out
+}
+
+func (a *adminDataSource) Users(query string, page, perPage int) ([]admin.User, int) {
+	all := listAll(a.store)
+	q := strings.ToLower(query)
+	var filtered []admin.User
+	for _, u := range all {
+		entry := admin.User{
+			ID:                   u.ID,
+			Name:                 u.Name,
+			AuthToken:            u.Token,
+			CanSpecifySubdomains: u.CanSpecifySubdomains,
+			CanShareTcpPorts:     u.CanShareTCPPorts,
+			MaxConnections:       u.MaxConnections,
+			// created_at is not yet surfaced through the typed User; fill
+			// with zero time which the template formats as a blank cell.
+		}
+		if q != "" && !strings.Contains(strings.ToLower(entry.Name), q) && !strings.Contains(strings.ToLower(entry.AuthToken), q) {
+			continue
+		}
+		filtered = append(filtered, entry)
+	}
+	total := len(filtered)
+	if perPage <= 0 {
+		perPage = 20
+	}
+	if page <= 0 {
+		page = 1
+	}
+	start := (page - 1) * perPage
+	if start >= total {
+		return []admin.User{}, total
+	}
+	end := start + perPage
+	if end > total {
+		end = total
+	}
+	return filtered[start:end], total
+}
+
+func (a *adminDataSource) Settings() []admin.Setting { return a.settings }
+
+func (a *adminDataSource) DisconnectSite(id string) bool {
+	return a.registry.DisconnectSubdomain(id)
+}
+
+func (a *adminDataSource) DeleteUser(id int) bool {
+	if a.store == nil {
+		return false
+	}
+	ok, err := a.store.DeleteUser(int64(id))
+	if err != nil {
+		return false
+	}
+	return ok
+}
+
+// listAll fetches every user once. Pagination happens in-memory above;
+// the user list is expected to stay small for the demo binary, and lifting
+// pagination into SQL is a follow-up if it ever grows.
+func listAll(store *sqlstore.Store) []*server.User {
+	if store == nil {
+		return nil
+	}
+	us, err := store.ListUsers()
+	if err != nil {
+		return nil
+	}
+	return us
+}
