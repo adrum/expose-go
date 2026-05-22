@@ -15,6 +15,7 @@ type Site struct {
 	Host       string // local upstream host as reported by the client (display only)
 	ServerHost string
 	ClientID   string
+	UserID     int // 0 for the AnonymousUser
 	Control    *protocol.Conn
 }
 
@@ -82,16 +83,18 @@ func (p *Pending) ResponseReader() io.Reader { return p.pr }
 
 // Registry tracks active sites and pending requests. Safe for concurrent use.
 type Registry struct {
-	mu       sync.Mutex
-	sites    map[string]*Site    // subdomain -> site
-	pending  map[string]*Pending // request_id -> pending
+	mu        sync.Mutex
+	sites     map[string]*Site    // subdomain -> site
+	pending   map[string]*Pending // request_id -> pending
+	userCount map[int]int         // user_id -> number of active sites
 }
 
 // NewRegistry returns an empty Registry.
 func NewRegistry() *Registry {
 	return &Registry{
-		sites:   make(map[string]*Site),
-		pending: make(map[string]*Pending),
+		sites:     make(map[string]*Site),
+		pending:   make(map[string]*Pending),
+		userCount: make(map[int]int),
 	}
 }
 
@@ -108,6 +111,7 @@ func (r *Registry) AddSite(s *Site) error {
 		return ErrSubdomainTaken
 	}
 	r.sites[s.Subdomain] = s
+	r.userCount[s.UserID]++
 	return nil
 }
 
@@ -119,7 +123,20 @@ func (r *Registry) RemoveSite(subdomain, clientID string) {
 	defer r.mu.Unlock()
 	if s, ok := r.sites[subdomain]; ok && s.ClientID == clientID {
 		delete(r.sites, subdomain)
+		if r.userCount[s.UserID] > 0 {
+			r.userCount[s.UserID]--
+		}
+		if r.userCount[s.UserID] == 0 {
+			delete(r.userCount, s.UserID)
+		}
 	}
+}
+
+// CountForUser returns the number of currently active sites owned by userID.
+func (r *Registry) CountForUser(userID int) int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.userCount[userID]
 }
 
 // LookupSite returns the active site for subdomain, or nil.
