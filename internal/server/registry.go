@@ -25,11 +25,17 @@ type Site struct {
 // Pending is a public HTTP request waiting for the client's proxy WS to
 // attach and stream a response. Created by the tunnel handler and consumed
 // by the proxy-WS dispatcher.
+//
+// HeaderBytes carries the serialized request line + headers (ending in
+// \r\n\r\n). Body is the streaming request body and may be nil when the
+// request has none; the proxy goroutine reads from it and forwards bytes
+// as additional binary frames so large uploads do not buffer in memory.
 type Pending struct {
-	RequestID    string
-	Subdomain    string
-	ClientID     string
-	RequestBytes []byte // serialized HTTP/1.1 request (headers + buffered body)
+	RequestID   string
+	Subdomain   string
+	ClientID    string
+	HeaderBytes []byte
+	Body        io.Reader
 
 	ready     chan struct{}
 	pr        *io.PipeReader
@@ -37,16 +43,17 @@ type Pending struct {
 	closeOnce sync.Once
 }
 
-func newPending(requestID, subdomain, clientID string, reqBytes []byte) *Pending {
+func newPending(requestID, subdomain, clientID string, header []byte, body io.Reader) *Pending {
 	pr, pw := io.Pipe()
 	return &Pending{
-		RequestID:    requestID,
-		Subdomain:    subdomain,
-		ClientID:     clientID,
-		RequestBytes: reqBytes,
-		ready:        make(chan struct{}),
-		pr:           pr,
-		pw:           pw,
+		RequestID:   requestID,
+		Subdomain:   subdomain,
+		ClientID:    clientID,
+		HeaderBytes: header,
+		Body:        body,
+		ready:       make(chan struct{}),
+		pr:          pr,
+		pw:          pw,
 	}
 }
 

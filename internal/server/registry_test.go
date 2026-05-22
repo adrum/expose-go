@@ -61,7 +61,7 @@ func TestRegistryRemoveSiteOnlyMatchingClient(t *testing.T) {
 
 func TestRegistryTakePendingIsOneShot(t *testing.T) {
 	r := NewRegistry()
-	p := newPending("req-1", "abc", "c1", []byte("hello"))
+	p := newPending("req-1", "abc", "c1", []byte("hello"), nil)
 	if err := r.AddPending(p); err != nil {
 		t.Fatal(err)
 	}
@@ -75,7 +75,7 @@ func TestRegistryTakePendingIsOneShot(t *testing.T) {
 }
 
 func TestPendingResponsePipe(t *testing.T) {
-	p := newPending("r", "s", "c", nil)
+	p := newPending("r", "s", "c", nil, nil)
 	go func() {
 		_ = p.WriteResponseChunk([]byte("hello "))
 		_ = p.WriteResponseChunk([]byte("world"))
@@ -91,7 +91,7 @@ func TestPendingResponsePipe(t *testing.T) {
 }
 
 func TestPendingWaitReady(t *testing.T) {
-	p := newPending("r", "s", "c", nil)
+	p := newPending("r", "s", "c", nil, nil)
 	done := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -105,7 +105,7 @@ func TestPendingWaitReady(t *testing.T) {
 }
 
 func TestPendingWaitReadyRespectsContext(t *testing.T) {
-	p := newPending("r", "s", "c", nil)
+	p := newPending("r", "s", "c", nil, nil)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	if err := p.WaitReady(ctx); err == nil {

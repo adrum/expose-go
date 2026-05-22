@@ -299,9 +299,15 @@ func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.E
 	}
 	conn.BindRequest(req.RequestID)
 
-	if err := conn.SendBinary(ctx, pending.RequestBytes); err != nil {
+	if err := conn.SendBinary(ctx, pending.HeaderBytes); err != nil {
 		pending.FailResponse(err)
-		return fmt.Errorf("send request bytes: %w", err)
+		return fmt.Errorf("send request headers: %w", err)
+	}
+	if pending.Body != nil {
+		if err := streamBodyFrames(ctx, conn, pending.Body); err != nil {
+			pending.FailResponse(err)
+			return fmt.Errorf("stream request body: %w", err)
+		}
 	}
 	pending.MarkReady()
 
@@ -324,6 +330,31 @@ func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.E
 		}
 		if err := pending.WriteResponseChunk(data); err != nil {
 			return fmt.Errorf("write response chunk: %w", err)
+		}
+	}
+}
+
+// streamBodyFrames copies body to conn as one or more binary frames. The
+// caller is responsible for the Content-Length contract on the wire so the
+// receiver knows when the body ends.
+func streamBodyFrames(ctx context.Context, conn *protocol.Conn, body io.Reader) error {
+	buf := make([]byte, 64*1024)
+	for {
+		n, err := body.Read(buf)
+		if n > 0 {
+			// Copy because conn.SendBinary may retain the slice through the
+			// underlying WebSocket library.
+			frame := make([]byte, n)
+			copy(frame, buf[:n])
+			if werr := conn.SendBinary(ctx, frame); werr != nil {
+				return werr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
 		}
 	}
 }
