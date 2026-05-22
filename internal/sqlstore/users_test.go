@@ -107,6 +107,72 @@ func TestSatisfiesUserStoreInterface(t *testing.T) {
 	var _ server.UserStore = (*sqlstore.Store)(nil)
 }
 
+func TestUpdateUserChangesFieldsButNotToken(t *testing.T) {
+	s := openMem(t)
+	id, err := s.AddUser(&server.User{Name: "alice", Token: "before", CanSpecifySubdomains: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpdateUser(id, &server.User{
+		Name:                 "alice-renamed",
+		CanSpecifySubdomains: false,
+		CanShareTCPPorts:     true,
+		MaxConnections:       7,
+	}); err != nil {
+		t.Fatalf("UpdateUser: %v", err)
+	}
+	got, err := s.FindByID(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Name != "alice-renamed" || got.CanSpecifySubdomains || !got.CanShareTCPPorts || got.MaxConnections != 7 {
+		t.Errorf("fields not updated: %+v", got)
+	}
+	if got.Token != "before" {
+		t.Errorf("UpdateUser must not mutate token, got %q", got.Token)
+	}
+}
+
+func TestUpdateUserUnknownID(t *testing.T) {
+	s := openMem(t)
+	if err := s.UpdateUser(999, &server.User{Name: "x"}); !errors.Is(err, server.ErrUserNotFound) {
+		t.Fatalf("expected ErrUserNotFound, got %v", err)
+	}
+}
+
+func TestUpdateUserTokenRotates(t *testing.T) {
+	s := openMem(t)
+	id, _ := s.AddUser(&server.User{Token: "old"})
+	if err := s.UpdateUserToken(id, "new"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.FindByToken("old"); !errors.Is(err, server.ErrUserNotFound) {
+		t.Errorf("old token still resolves: %v", err)
+	}
+	u, err := s.FindByToken("new")
+	if err != nil {
+		t.Fatalf("new token not found: %v", err)
+	}
+	if int64(u.ID) != id {
+		t.Errorf("FindByToken returned wrong user id %d", u.ID)
+	}
+}
+
+func TestUpdateUserTokenRequiresNonEmpty(t *testing.T) {
+	s := openMem(t)
+	id, _ := s.AddUser(&server.User{Token: "tok"})
+	if err := s.UpdateUserToken(id, ""); err == nil {
+		t.Fatal("expected error for empty token")
+	}
+}
+
+func TestFindByIDNotFound(t *testing.T) {
+	s := openMem(t)
+	if _, err := s.FindByID(404); !errors.Is(err, server.ErrUserNotFound) {
+		t.Fatalf("expected ErrUserNotFound, got %v", err)
+	}
+}
+
 func TestPersistsAcrossReopen(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "expose.db")
 	first, err := sqlstore.Open(path)
