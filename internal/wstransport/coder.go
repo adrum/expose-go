@@ -6,11 +6,17 @@ package wstransport
 import (
 	"context"
 	"fmt"
+	"net/http"
 
 	"github.com/coder/websocket"
 
 	"github.com/adrum/expose-go/internal/protocol"
 )
+
+// DefaultReadLimit raises coder/websocket's per-message read limit to 16 MiB.
+// The library's stock 32 KiB default cuts off serialized HTTP requests for
+// even modest uploads and headers, so we lift it everywhere we wrap a Conn.
+const DefaultReadLimit = 16 << 20
 
 // CoderConn wraps a *websocket.Conn from github.com/coder/websocket so it can
 // be used as a protocol.FrameTransport.
@@ -19,8 +25,22 @@ type CoderConn struct {
 }
 
 // Wrap returns a FrameTransport backed by c. The caller is responsible for
-// closing it (Close also closes c with status 1000/normal).
-func Wrap(c *websocket.Conn) *CoderConn { return &CoderConn{c: c} }
+// closing it (Close also closes c with status 1000/normal). Wrap raises the
+// per-message read limit to DefaultReadLimit.
+func Wrap(c *websocket.Conn) *CoderConn {
+	c.SetReadLimit(DefaultReadLimit)
+	return &CoderConn{c: c}
+}
+
+// Dial opens a WebSocket connection to url and returns it wrapped as a
+// FrameTransport. header is sent verbatim; pass nil for none.
+func Dial(ctx context.Context, url string, header http.Header) (*CoderConn, *http.Response, error) {
+	c, resp, err := websocket.Dial(ctx, url, &websocket.DialOptions{HTTPHeader: header})
+	if err != nil {
+		return nil, resp, err
+	}
+	return Wrap(c), resp, nil
+}
 
 // ReadFrame reads the next WebSocket message. coder/websocket coalesces
 // continuation frames into one logical message; we surface that as a single
