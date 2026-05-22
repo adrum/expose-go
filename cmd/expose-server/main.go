@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/adrum/expose-go/internal/admin"
 	"github.com/adrum/expose-go/internal/server"
@@ -24,31 +25,52 @@ var Version = "dev"
 func main() {
 	var (
 		addr     = flag.String("addr", ":8080", "address to listen on")
-		hostname = flag.String("hostname", "localhost", "public hostname for tunnels")
+		hostname = flag.String("hostname", "localhost", "public hostname for tunnels (admin lives on this host; tunnels on subdomains)")
 	)
 	flag.Parse()
 
 	registry := server.NewRegistry()
 	logger := log.New(os.Stderr, "[expose-server] ", log.LstdFlags)
 
-	mux := http.NewServeMux()
-	admin.Mount(mux, admin.NewFakeDataSource(*hostname))
-	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{
+	adminMux := http.NewServeMux()
+	admin.Mount(adminMux, admin.NewFakeDataSource(*hostname))
+
+	control := server.ControlHandler(server.ControlOptions{
 		Hostname:       *hostname,
 		WelcomeMessage: "Thank you for using expose.",
 		Registry:       registry,
 		Logger:         logger,
-	}))
-	// Public-traffic catch-all. Must be registered last so the more specific
-	// admin and control routes win.
-	mux.Handle("/", server.TunnelHandler(server.TunnelOptions{
+	})
+	tunnel := server.TunnelHandler(server.TunnelOptions{
 		Registry: registry,
 		Hostname: *hostname,
 		Logger:   logger,
+	})
+
+	root := http.NewServeMux()
+	// Control endpoint is reachable on any host (gated by the
+	// X-Expose-Control header inside the handler).
+	root.Handle("GET /expose/control", control)
+	// Everything else is dispatched by Host header: requests landing on the
+	// configured hostname hit the admin dashboard; everything else is
+	// public tunnel traffic.
+	root.Handle("/", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if stripPort(r.Host) == *hostname {
+			adminMux.ServeHTTP(w, r)
+			return
+		}
+		tunnel.ServeHTTP(w, r)
 	}))
 
-	fmt.Printf("expose-server %s — dashboard at http://%s\n", Version, *addr)
-	if err := http.ListenAndServe(*addr, mux); err != nil {
+	fmt.Printf("expose-server %s — listening on %s (admin host: %s)\n", Version, *addr, *hostname)
+	if err := http.ListenAndServe(*addr, root); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func stripPort(host string) string {
+	if i := strings.IndexByte(host, ':'); i >= 0 {
+		return host[:i]
+	}
+	return host
 }
