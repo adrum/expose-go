@@ -262,6 +262,29 @@ func sortedKeys[V any](m map[string]V) []string {
 	return out
 }
 
+// warnAboutConfigLoad turns a config.Load failure into a single, readable
+// stderr line. Three shapes:
+//   - loc.Path empty + ErrNotExist: $EXPOSE_CONFIG_FILE points at a file
+//     that doesn't exist yet — say so and move on.
+//   - loc.Path set + ErrNotExist: shouldn't happen via the normal lookup
+//     (Locate's stat would have caught it earlier) but handle defensively.
+//   - anything else: the file existed but couldn't be parsed.
+func warnAboutConfigLoad(loc config.Located, err error) {
+	if errors.Is(err, os.ErrNotExist) {
+		if explicit := os.Getenv("EXPOSE_CONFIG_FILE"); explicit != "" {
+			fmt.Fprintf(os.Stderr, "expose: warning: EXPOSE_CONFIG_FILE=%q does not exist; using defaults\n", explicit)
+			return
+		}
+		// Not reachable for the normal lookup path, but degrade gracefully.
+		return
+	}
+	if loc.Path == "" {
+		fmt.Fprintf(os.Stderr, "expose: warning: ignoring config: %v\n", err)
+		return
+	}
+	fmt.Fprintf(os.Stderr, "expose: warning: ignoring %s: %v\n", loc.Path, err)
+}
+
 func homeDir() string {
 	if h, err := os.UserHomeDir(); err == nil && h != "" {
 		return h

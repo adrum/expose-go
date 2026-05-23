@@ -140,7 +140,7 @@ func runShare(args []string) error {
 
 	cfg, loc, err := config.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "expose: warning: ignoring %s: %v\n", loc.Path, err)
+		warnAboutConfigLoad(loc, err)
 		cfg = config.Default()
 	}
 
@@ -242,7 +242,7 @@ func runSharePort(args []string) error {
 
 	cfg, loc, err := config.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "expose: warning: ignoring %s: %v\n", loc.Path, err)
+		warnAboutConfigLoad(loc, err)
 		cfg = config.Default()
 	}
 	resolvedToken := *token
