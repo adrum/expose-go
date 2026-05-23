@@ -13,6 +13,11 @@ import (
 // constant-time so the wrapper does not leak credential length via timing.
 // realm is sent in the WWW-Authenticate header; the browser groups prompts
 // by realm so a static value keeps re-auth from popping up between pages.
+//
+// On success, the wrapper rewrites the inbound request so the handler
+// sees an authoritative session identity: X-Admin-User is set to the
+// HTTP Basic username; X-Admin-Provider is set to "basic". Pre-existing
+// X-Admin-* headers from clients are stripped — defense in depth.
 func BasicAuth(h http.Handler, wantUser, wantPass, realm string) http.Handler {
 	if realm == "" {
 		realm = "expose-server"
@@ -28,6 +33,17 @@ func BasicAuth(h http.Handler, wantUser, wantPass, realm string) http.Handler {
 			http.Error(w, "Unauthorized", http.StatusUnauthorized)
 			return
 		}
+		stripIdentityHeaders(r)
+		r.Header.Set("X-Admin-User", u)
+		r.Header.Set("X-Admin-Provider", "basic")
 		h.ServeHTTP(w, r)
 	})
+}
+
+// stripIdentityHeaders removes any client-supplied X-Admin-* headers so a
+// downstream handler can trust whatever the middleware sets.
+func stripIdentityHeaders(r *http.Request) {
+	r.Header.Del("X-Admin-User")
+	r.Header.Del("X-Admin-Email")
+	r.Header.Del("X-Admin-Provider")
 }

@@ -320,6 +320,49 @@ func TestRegenerateUserTokenIssuesNewToken(t *testing.T) {
 	}
 }
 
+func TestSignedInUserAndLogoutRenderInNavbar(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	req, _ := http.NewRequest("GET", srv.URL+"/sites", nil)
+	req.Header.Set("X-Admin-User", "alice@example.com")
+	req.Header.Set("X-Admin-Email", "alice@example.com")
+	req.Header.Set("X-Admin-Provider", "oidc")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(body), "alice@example.com") {
+		t.Error("user chip missing from navbar")
+	}
+	if !strings.Contains(string(body), `href="/auth/logout"`) {
+		t.Error("logout link missing for OIDC session")
+	}
+}
+
+func TestBasicAuthSignedInDoesNotShowLogoutLink(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+
+	req, _ := http.NewRequest("GET", srv.URL+"/sites", nil)
+	req.Header.Set("X-Admin-User", "operator")
+	req.Header.Set("X-Admin-Provider", "basic")
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, _ := io.ReadAll(res.Body)
+	if !strings.Contains(string(body), "operator") {
+		t.Error("user chip missing")
+	}
+	if strings.Contains(string(body), `href="/auth/logout"`) {
+		t.Error("logout link should not appear for basic-auth sessions")
+	}
+}
+
 func TestShortToken(t *testing.T) {
 	// Authoritative for the format the UI displays.
 	u := admin.User{AuthToken: "a8f4b3c2e1d09876fedcba0987654321"}

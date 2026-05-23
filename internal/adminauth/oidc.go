@@ -153,6 +153,10 @@ func (o *OIDC) Middleware(h http.Handler) http.Handler {
 		if c, err := r.Cookie(o.cookieKey); err == nil {
 			if payload, err := verifySession(o.sessKey, c.Value); err == nil {
 				if o.emailAllowed(payload.Email) {
+					stripIdentityHeaders(r)
+					r.Header.Set("X-Admin-User", payload.Email)
+					r.Header.Set("X-Admin-Email", payload.Email)
+					r.Header.Set("X-Admin-Provider", "oidc")
 					h.ServeHTTP(w, r)
 					return
 				}

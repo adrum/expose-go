@@ -69,8 +69,8 @@ type baseData struct {
 	ShowLogout bool
 }
 
-func (h *handler) base(title, active string) baseData {
-	return baseData{
+func (h *handler) base(r *http.Request, title, active string) baseData {
+	bd := baseData{
 		Title:    title,
 		Hostname: h.ds.Hostname(),
 		Nav: []navItem{
@@ -79,6 +79,19 @@ func (h *handler) base(title, active string) baseData {
 			{"/settings", "Settings", active == "settings"},
 		},
 	}
+	// Identity headers are populated by the auth middleware
+	// (internal/adminauth). When neither is set the dashboard renders
+	// without a sign-in chip — that's the "no auth wrapper" case.
+	if name := r.Header.Get("X-Admin-User"); name != "" {
+		bd.User = &viewUser{
+			Name:  name,
+			Email: r.Header.Get("X-Admin-Email"),
+		}
+		// Only OIDC has a logout endpoint we can link to; Basic auth's
+		// "logout" is closing the tab.
+		bd.ShowLogout = r.Header.Get("X-Admin-Provider") == "oidc"
+	}
+	return bd
 }
 
 func (h *handler) redirectHome(w http.ResponseWriter, r *http.Request) {
@@ -92,7 +105,7 @@ type sitesData struct {
 
 func (h *handler) sitesIndex(w http.ResponseWriter, r *http.Request) {
 	data := sitesData{
-		baseData: h.base("Sites", "sites"),
+		baseData: h.base(r, "Sites", "sites"),
 		Sites:    h.ds.Sites(r.URL.Query().Get("q")),
 	}
 	h.render(w, "sites", data)
@@ -100,7 +113,7 @@ func (h *handler) sitesIndex(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) sitesRows(w http.ResponseWriter, r *http.Request) {
 	data := sitesData{
-		baseData: h.base("Sites", "sites"),
+		baseData: h.base(r, "Sites", "sites"),
 		Sites:    h.ds.Sites(r.URL.Query().Get("q")),
 	}
 	h.renderFragment(w, "sites-rows", data)
@@ -133,7 +146,7 @@ func (h *handler) usersIndex(w http.ResponseWriter, r *http.Request) {
 		last = 1
 	}
 	h.render(w, "users", usersData{
-		baseData: h.base("Users", "users"),
+		baseData: h.base(r, "Users", "users"),
 		Users:    users,
 		Total:    total,
 		Page:     page,
@@ -155,7 +168,7 @@ func (h *handler) usersRows(w http.ResponseWriter, r *http.Request) {
 		last = 1
 	}
 	h.renderFragment(w, "users-rows", usersData{
-		baseData: h.base("Users", "users"),
+		baseData: h.base(r, "Users", "users"),
 		Users:    users,
 		Total:    total,
 		Page:     page,
@@ -170,7 +183,7 @@ type settingsData struct {
 
 func (h *handler) settingsIndex(w http.ResponseWriter, r *http.Request) {
 	h.render(w, "settings", settingsData{
-		baseData: h.base("Settings", "settings"),
+		baseData: h.base(r, "Settings", "settings"),
 		Settings: h.ds.Settings(),
 	})
 }
@@ -225,7 +238,7 @@ func (h *handler) usersEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.render(w, "user_edit", userEditData{
-		baseData: h.base("Edit user · "+user.Name, "users"),
+		baseData: h.base(r, "Edit user · "+user.Name, "users"),
 		Edit:     user,
 		NewToken: r.URL.Query().Get("new_token"),
 		ErrorMsg: r.URL.Query().Get("error"),
