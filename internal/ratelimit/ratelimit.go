@@ -10,6 +10,7 @@
 package ratelimit
 
 import (
+	"context"
 	"sync"
 	"time"
 
@@ -68,9 +69,8 @@ func (l *Limiter) Allow(key string) bool {
 	return e.limiter.AllowN(now, 1)
 }
 
-// GC drops idle entries. Callers can wire it to a periodic ticker; for
-// short-lived processes the auto-cleanup on Allow plus process exit is
-// usually enough and explicit GC is unnecessary.
+// GC drops idle entries. Callers can wire it to a periodic ticker (via
+// RunGC) or invoke it from their own scheduler.
 func (l *Limiter) GC() {
 	if l.idleEviction <= 0 {
 		return
@@ -81,6 +81,26 @@ func (l *Limiter) GC() {
 	for k, e := range l.buckets {
 		if e.lastSeen.Before(cutoff) {
 			delete(l.buckets, k)
+		}
+	}
+}
+
+// RunGC calls GC at interval until ctx is done. Intended to be spawned in
+// a goroutine. Cheap — the GC pass is O(keys) under the limiter's mutex,
+// so an interval comfortably larger than the typical idle window is fine.
+// Returns when ctx is canceled.
+func (l *Limiter) RunGC(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			l.GC()
 		}
 	}
 }
@@ -155,7 +175,7 @@ func (f *FailureLimiter) RecordFailure(key string) {
 }
 
 // GC drops entries whose windows have expired. Like Limiter.GC, callers
-// can wire it to a ticker if they want a tight memory bound.
+// can wire it to a ticker (via RunGC) if they want a tight memory bound.
 func (f *FailureLimiter) GC() {
 	cutoff := nowFn().Add(-f.window)
 	f.mu.Lock()
@@ -163,6 +183,24 @@ func (f *FailureLimiter) GC() {
 	for k, e := range f.failures {
 		if e.windowStart.Before(cutoff) {
 			delete(f.failures, k)
+		}
+	}
+}
+
+// RunGC calls GC at interval until ctx is done. Intended to be spawned in
+// a goroutine; returns when ctx is canceled.
+func (f *FailureLimiter) RunGC(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		return
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			f.GC()
 		}
 	}
 }

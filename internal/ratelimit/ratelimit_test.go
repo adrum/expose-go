@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"context"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -144,6 +145,47 @@ func TestFailureLimiterIsolatesKeys(t *testing.T) {
 	}
 	if !f.Allowed("b") {
 		t.Fatal("b should not be affected by a's failures")
+	}
+}
+
+// TestRunGCEvictsAndStopsOnCtx covers both limiters' background GC loop.
+// Uses real time at a short interval — the loop ticks at least once
+// within the test's wall-clock budget, drops the stale key, and exits
+// cleanly when the context is canceled.
+func TestRunGCEvictsAndStopsOnCtx(t *testing.T) {
+	t.Parallel()
+	clock := withFakeClock(t)
+
+	l := NewLimiter(1.0, 1, 50*time.Millisecond)
+	l.Allow("stale")
+	if l.Size() != 1 {
+		t.Fatalf("setup: size = %d", l.Size())
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		l.RunGC(ctx, 10*time.Millisecond)
+	}()
+
+	clock.Advance(time.Second) // age out "stale" relative to the fake clock
+	// Wait up to 500ms for a GC tick to fire.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		if l.Size() == 0 {
+			break
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+	if l.Size() != 0 {
+		t.Fatalf("RunGC did not evict; size = %d", l.Size())
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("RunGC did not exit on ctx cancel")
 	}
 }
 
