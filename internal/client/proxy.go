@@ -357,8 +357,13 @@ func setRequestBody(parsed *http.Request, src io.Reader) {
 		// chunked-encoded; decode them so Client.Do can re-encode for the
 		// upstream connection.
 		parsed.Body = io.NopCloser(httputil.NewChunkedReader(src))
-		// Body is now plain bytes — let Client.Do decide encoding.
-		parsed.TransferEncoding = nil
+		// Tell Client.Do to chunk on the wire. Without this it might send
+		// no body — for HTTP/1.1 a request with no Content-Length and no
+		// Transfer-Encoding has an empty body by spec, and the http
+		// package treats ContentLength=-1 without TransferEncoding as a
+		// hint to compute the length by buffering, not to chunk.
+		parsed.TransferEncoding = []string{"chunked"}
+		parsed.ContentLength = -1
 	}
 }
 

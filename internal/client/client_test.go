@@ -1,6 +1,7 @@
 package client_test
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -181,6 +182,67 @@ func TestEndToEndLargeUploadStreams(t *testing.T) {
 	if string(body) != fmt.Sprintf("echoed %d bytes", size) {
 		t.Fatalf("body = %q", body)
 	}
+}
+
+// TestEndToEndChunkedUploadPassesThrough drives a chunked transfer-encoded
+// request body through the tunnel and asserts the upstream sees the
+// decoded bytes. The capture path goes through httputil.NewChunkedReader,
+// so this test pins that decoding stays correct as the rest of the data
+// path evolves.
+func TestEndToEndChunkedUploadPassesThrough(t *testing.T) {
+	var seenBody []byte
+	var seenTE string
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenTE = strings.Join(r.TransferEncoding, ",")
+		seenBody, _ = io.ReadAll(r.Body)
+		fmt.Fprintf(w, "got %d bytes", len(seenBody))
+	})
+	f := newFixture(t, upstream, "chunked")
+
+	// Hand-craft a chunked HTTP/1.1 request over a raw TCP connection so we
+	// have full control over the wire format — http.Client only sends
+	// chunked for a narrow set of conditions and even then re-frames.
+	addr := strings.TrimPrefix(f.tunnelSrv.URL, "http://")
+	conn, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+
+	host := f.sess.Info().Subdomain + ".example.com"
+	wire := "POST /upload HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Transfer-Encoding: chunked\r\n" +
+		"Content-Type: text/plain\r\n" +
+		"Connection: close\r\n" +
+		"\r\n" +
+		"5\r\nhello\r\n" +
+		"6\r\n world\r\n" +
+		"7\r\n chunks\r\n" +
+		"0\r\n\r\n"
+	if _, err := conn.Write([]byte(wire)); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != 200 {
+		t.Fatalf("status = %d, body = %q", resp.StatusCode, body)
+	}
+	if string(body) != "got 18 bytes" {
+		t.Fatalf("response body = %q", body)
+	}
+	if string(seenBody) != "hello world chunks" {
+		t.Fatalf("upstream body = %q, want %q", seenBody, "hello world chunks")
+	}
+	// Go's net/http server transparently decodes chunked, so r.Body yields
+	// the decoded bytes. r.TransferEncoding may or may not be populated;
+	// we don't assert on it, just on the decoded body.
+	_ = seenTE
 }
 
 func TestEndToEndUpstreamRedirectForwarded(t *testing.T) {

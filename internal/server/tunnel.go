@@ -136,22 +136,33 @@ func TunnelHandler(opts TunnelOptions) http.Handler {
 // HTTP/1.1 wire form, ending in \r\n\r\n. The body is not included — it
 // flows separately as raw bytes through the bidirectional pipe (which also
 // carries any post-upgrade WebSocket frames).
+//
+// net/http's request parser strips Content-Length and Transfer-Encoding
+// from r.Header and exposes them via the typed r.ContentLength and
+// r.TransferEncoding fields. We re-emit both explicitly so the receiving
+// client side has the framing information it needs to delimit the body.
 func serializeRequestHeaders(r *http.Request) []byte {
 	var hdr bytes.Buffer
 	fmt.Fprintf(&hdr, "%s %s HTTP/1.1\r\n", r.Method, r.URL.RequestURI())
 	fmt.Fprintf(&hdr, "Host: %s\r\n", r.Host)
 	for k, vs := range r.Header {
-		// Host is emitted above. Content-Length and Transfer-Encoding are
-		// passed through so the receiver knows how to delimit the body —
-		// the public caller's framing is what's on the wire.
-		if strings.EqualFold(k, "Host") {
+		// Host is emitted above; Content-Length and Transfer-Encoding are
+		// re-added below from the typed fields so the wire form matches
+		// what the public client sent regardless of what stays in Header.
+		if strings.EqualFold(k, "Host") ||
+			strings.EqualFold(k, "Content-Length") ||
+			strings.EqualFold(k, "Transfer-Encoding") {
 			continue
 		}
 		for _, v := range vs {
 			fmt.Fprintf(&hdr, "%s: %s\r\n", k, v)
 		}
 	}
-	if r.ContentLength > 0 && r.Header.Get("Content-Length") == "" {
+	if len(r.TransferEncoding) > 0 {
+		fmt.Fprintf(&hdr, "Transfer-Encoding: %s\r\n", strings.Join(r.TransferEncoding, ","))
+	} else if r.ContentLength >= 0 {
+		// ContentLength is 0 for bodyless requests and the explicit value
+		// otherwise. Emitting Content-Length: 0 for a GET is fine.
 		fmt.Fprintf(&hdr, "Content-Length: %d\r\n", r.ContentLength)
 	}
 	hdr.WriteString("\r\n")
