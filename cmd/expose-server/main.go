@@ -43,6 +43,7 @@ func run() error {
 		seedName    = flag.String("seed-name", "seed", "display name for the seeded user")
 		maxConns    = flag.Int("seed-max-connections", 0, "per-user active connection cap for the seeded user (0 = unlimited)")
 		reservedRaw = flag.String("reserved-subdomains", "", "comma-separated subdomains that clients cannot claim")
+		maxConnLen  = flag.Duration("max-connection-length", 0, "force-close authenticated tunnels after this duration (0 = unlimited)")
 		adminUser     = flag.String("admin-user", "", "if set with -admin-pass, require HTTP Basic auth on the admin dashboard")
 		adminPass     = flag.String("admin-pass", "", "see -admin-user")
 		oidcIssuer    = flag.String("oidc-issuer", "", "if set, protect the admin with OIDC against this provider's issuer URL")
@@ -125,13 +126,14 @@ func run() error {
 	}
 
 	control := server.ControlHandler(server.ControlOptions{
-		Hostname:           *hostname,
-		WelcomeMessage:     "Thank you for using expose.",
-		Registry:           registry,
-		ValidateAuthTokens: *validate,
-		Users:              store,
-		ReservedSubdomains: reserved,
-		Logger:             logger,
+		Hostname:                *hostname,
+		WelcomeMessage:          "Thank you for using expose.",
+		Registry:                registry,
+		ValidateAuthTokens:      *validate,
+		Users:                   store,
+		ReservedSubdomains:      reserved,
+		MaximumConnectionLength: *maxConnLen,
+		Logger:                  logger,
 	})
 	tunnel := server.TunnelHandler(server.TunnelOptions{
 		Registry: registry,

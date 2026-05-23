@@ -58,6 +58,14 @@ type ControlOptions struct {
 	// Comparison is case-insensitive.
 	ReservedSubdomains []string
 
+	// MaximumConnectionLength caps an authenticated tunnel's lifetime.
+	// Zero means unlimited (the default). After authenticated, the server
+	// sends setMaximumConnectionLength with the value in minutes
+	// (rounded up to the nearest whole minute) and, when the timer fires,
+	// emits closeWithoutReconnect and closes the connection
+	// (docs/protocol.md §6.4 / §4.4).
+	MaximumConnectionLength time.Duration
+
 	// Logger receives diagnostic messages. nil disables logging.
 	Logger *log.Logger
 }
@@ -266,11 +274,40 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 	}
 	opts.logf("control: session up subdomain=%q user_id=%d client_id=%s", subdomain, user.ID, clientID)
 
+	// Maximum connection length (docs/protocol.md §6.4): announce the
+	// limit and arm a timer that emits closeWithoutReconnect then cancels
+	// the steady-state context so the read loop exits.
+	loopCtx := ctx
+	if opts.MaximumConnectionLength > 0 {
+		minutes := int((opts.MaximumConnectionLength + time.Minute - 1) / time.Minute)
+		if minutes < 1 {
+			minutes = 1
+		}
+		if err := conn.SendEvent(ctx, protocol.EventSetMaximumConnectionLength, protocol.SetMaximumConnectionLength{
+			Length: minutes,
+		}); err != nil {
+			return fmt.Errorf("send setMaximumConnectionLength: %w", err)
+		}
+		var cancelLoop context.CancelFunc
+		loopCtx, cancelLoop = context.WithCancel(ctx)
+		defer cancelLoop()
+		timer := time.AfterFunc(opts.MaximumConnectionLength, func() {
+			// context.Background here so the cancel below does not race
+			// the send-then-cancel ordering. We deliberately ignore the
+			// send error: if the write fails the conn is already gone.
+			_ = conn.SendEvent(context.Background(), protocol.EventCloseWithoutReconnect, protocol.Message{
+				Message: "maximum connection length reached",
+			})
+			cancelLoop()
+		})
+		defer timer.Stop()
+	}
+
 	// Steady state: there are currently no client→server steady-state events
 	// (pong is vestigial; see protocol.md §12). Block reading until the
-	// client disconnects; unexpected events are logged and ignored.
+	// client disconnects, the max-length timer fires, or ctx is cancelled.
 	for {
-		evt, err := conn.ReadEvent(ctx)
+		evt, err := conn.ReadEvent(loopCtx)
 		if err != nil {
 			if isExpectedCloseErr(err) {
 				return nil

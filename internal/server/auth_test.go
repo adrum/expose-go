@@ -217,6 +217,48 @@ func TestAuthReservedSubdomainRejected(t *testing.T) {
 	}
 }
 
+func TestMaximumConnectionLengthSendsAnnounceAndFatal(t *testing.T) {
+	url := authFixture(t, server.ControlOptions{
+		MaximumConnectionLength: 50 * time.Millisecond,
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+
+	c, _, err := websocket.Dial(ctx, toWS(url, ""), &websocket.DialOptions{
+		HTTPHeader: http.Header{"X-Expose-Control": []string{"enabled"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close(websocket.StatusNormalClosure, "")
+
+	payload, _ := protocol.Encode(protocol.EventAuthenticate, protocol.AuthenticateHTTP{
+		Type: protocol.TunnelHTTP, Host: "127.0.0.1:3000", Subdomain: "timed",
+	})
+	if err := c.Write(ctx, websocket.MessageText, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	// Expect authenticated, then setMaximumConnectionLength, then
+	// closeWithoutReconnect once the timer fires.
+	if got := mustReadEnv(t, ctx, c).Event; got != protocol.EventAuthenticated {
+		t.Fatalf("event[0] = %q, want authenticated", got)
+	}
+	env := mustReadEnv(t, ctx, c)
+	if env.Event != protocol.EventSetMaximumConnectionLength {
+		t.Fatalf("event[1] = %q, want setMaximumConnectionLength", env.Event)
+	}
+	var lengthMsg protocol.SetMaximumConnectionLength
+	_ = protocol.DecodeAs(env, &lengthMsg)
+	if lengthMsg.Length != 1 {
+		t.Errorf("Length = %d, want 1 (50ms rounded up)", lengthMsg.Length)
+	}
+	if got := mustReadEnv(t, ctx, c).Event; got != protocol.EventCloseWithoutReconnect {
+		t.Fatalf("event[2] = %q, want closeWithoutReconnect", got)
+	}
+}
+
 func TestAuthAnonymousWhenValidationDisabled(t *testing.T) {
 	// With ValidateAuthTokens false, no Users store, and an empty token,
 	// the connection should be accepted as the anonymous user.
