@@ -36,9 +36,18 @@ type Options struct {
 	// Version is sent as the version query parameter; empty omits it.
 	Version string
 
-	// Upstream is the local host:port to forward requests to, e.g. 127.0.0.1:3000.
-	// Required for HTTP tunnels.
+	// Upstream is the local host:port to forward to, e.g. 127.0.0.1:3000.
+	// Required.
 	Upstream string
+
+	// TunnelType is "http" (default) or "tcp". TCP tunnels expose a raw
+	// byte stream on a server-allocated port rather than an HTTP subdomain.
+	TunnelType string
+
+	// LocalPort is the local TCP port for type=tcp tunnels. The server
+	// echoes this back as the "port" field of authenticated and the client
+	// dials 127.0.0.1:LocalPort for every inbound createTcpProxy.
+	LocalPort int
 
 	// Subdomain optionally requests a specific subdomain.
 	Subdomain string
@@ -118,12 +127,21 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 	}
 	conn := protocol.NewConn(transport)
 
-	if err := conn.SendEvent(ctx, protocol.EventAuthenticate, protocol.AuthenticateHTTP{
-		Type:       protocol.TunnelHTTP,
-		Host:       opts.Upstream,
-		Subdomain:  opts.Subdomain,
-		ServerHost: opts.ServerHost,
-	}); err != nil {
+	var authPayload any
+	if opts.TunnelType == protocol.TunnelTCP {
+		authPayload = protocol.AuthenticateTCP{
+			Type: protocol.TunnelTCP,
+			Port: opts.LocalPort,
+		}
+	} else {
+		authPayload = protocol.AuthenticateHTTP{
+			Type:       protocol.TunnelHTTP,
+			Host:       opts.Upstream,
+			Subdomain:  opts.Subdomain,
+			ServerHost: opts.ServerHost,
+		}
+	}
+	if err := conn.SendEvent(ctx, protocol.EventAuthenticate, authPayload); err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("client: send authenticate: %w", err)
 	}
@@ -194,6 +212,17 @@ func (s *Session) Run(ctx context.Context) error {
 					s.opts.logf("client: proxy for request_id=%s: %v", cp.RequestID, err)
 				}
 			}(cp)
+		case protocol.EventCreateTCPProxy:
+			var ctp protocol.CreateTCPProxy
+			if err := protocol.DecodeAs(env, &ctp); err != nil {
+				s.opts.logf("client: bad createTcpProxy payload: %v", err)
+				continue
+			}
+			go func(ctp protocol.CreateTCPProxy) {
+				if err := s.handleTCPProxy(ctx, ctp); err != nil {
+					s.opts.logf("client: tcp proxy for tcp_request_id=%s: %v", ctp.TCPRequestID, err)
+				}
+			}(ctp)
 		case protocol.EventSetMaximumConnectionLength:
 			var m protocol.SetMaximumConnectionLength
 			_ = protocol.DecodeAs(env, &m)

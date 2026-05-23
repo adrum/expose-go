@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -380,6 +381,112 @@ func TestEndToEndPreventCORS(t *testing.T) {
 	defer resp.Body.Close()
 	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
 		t.Fatalf("Access-Control-Allow-Origin = %q, want *", got)
+	}
+}
+
+// TestEndToEndTCPTunnel exposes a local TCP echo server through the
+// tunnel and verifies that a public TCP client connecting to the server-
+// allocated shared_port can round-trip bytes (docs/protocol.md §9).
+func TestEndToEndTCPTunnel(t *testing.T) {
+	localListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = localListener.Close() })
+	localPort := localListener.Addr().(*net.TCPAddr).Port
+	// Read one chunk, echo it, close. Closing is what propagates "response
+	// done" all the way back to the public TCP client — TCP tunnels do not
+	// have a half-close path through the WS proxy (spec §9: "close on
+	// either side closes the other").
+	go func() {
+		for {
+			c, err := localListener.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 1024)
+				n, _ := c.Read(buf)
+				if n > 0 {
+					_, _ = c.Write(buf[:n])
+				}
+			}(c)
+		}
+	}()
+
+	store := server.NewMemoryUserStore(&server.User{ID: 1, Token: "tok", CanShareTCPPorts: true})
+	mux := http.NewServeMux()
+	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{
+		Hostname:            "example.com",
+		Registry:            server.NewRegistry(),
+		ValidateAuthTokens:  true,
+		Users:               store,
+		AllowTCPPortSharing: true,
+		TCPPortRange:        [2]int{55000, 55050},
+	}))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, client.Options{
+		ServerURL:  srv.URL,
+		AuthToken:  "tok",
+		TunnelType: "tcp",
+		LocalPort:  localPort,
+		Upstream:   fmt.Sprintf("127.0.0.1:%d", localPort),
+	})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer sess.Close()
+	go sess.Run(ctx)
+
+	sharedPort := sess.Info().SharedPort
+	if sharedPort == 0 {
+		t.Fatal("server did not allocate a shared_port")
+	}
+
+	pub, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", sharedPort))
+	if err != nil {
+		t.Fatalf("public dial: %v", err)
+	}
+	defer pub.Close()
+	if _, err := pub.Write([]byte("hello tcp")); err != nil {
+		t.Fatal(err)
+	}
+	got, err := io.ReadAll(pub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "hello tcp" {
+		t.Fatalf("got %q, want %q", got, "hello tcp")
+	}
+}
+
+func TestEndToEndTCPRejectedWithoutFlag(t *testing.T) {
+	store := server.NewMemoryUserStore(&server.User{ID: 1, Token: "tok", CanShareTCPPorts: true})
+	mux := http.NewServeMux()
+	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{
+		Hostname:           "example.com",
+		Registry:           server.NewRegistry(),
+		ValidateAuthTokens: true,
+		Users:              store,
+	}))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	_, err := client.Connect(ctx, client.Options{
+		ServerURL: srv.URL, AuthToken: "tok",
+		TunnelType: "tcp", LocalPort: 1234, Upstream: "127.0.0.1:1234",
+	})
+	var fatal *client.FatalError
+	if !errors.As(err, &fatal) || fatal.Message != "tcp_port_sharing_disabled" {
+		t.Fatalf("expected tcp_port_sharing_disabled fatal, got %v", err)
 	}
 }
 
