@@ -24,6 +24,7 @@ import (
 
 	"github.com/adrum/expose-go/internal/client"
 	"github.com/adrum/expose-go/internal/config"
+	"github.com/adrum/expose-go/internal/protocol"
 )
 
 // Version is injected at build time via -ldflags "-X main.Version=...".
@@ -132,7 +133,21 @@ func runShare(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	sess, err := client.Connect(ctx, client.Options{
+	announce := func(info protocol.Authenticated) {
+		if *quiet {
+			return
+		}
+		host := info.ServerHost
+		if host == "" {
+			host = "<server>"
+		}
+		fmt.Printf("expose %s — forwarding https://%s.%s -> http://%s\n", Version, info.Subdomain, host, upstream)
+		if info.Message != "" {
+			fmt.Println(info.Message)
+		}
+	}
+
+	err = client.RunWithRetry(ctx, client.Options{
 		ServerURL:  serverURL,
 		AuthToken:  resolvedToken,
 		Version:    Version,
@@ -140,32 +155,14 @@ func runShare(args []string) error {
 		Subdomain:  *subdomain,
 		ServerHost: *serverHost,
 		Logger:     logger,
-	})
+	}, client.RetryOptions{}, announce)
 	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil // user quit
+		}
 		var fatal *client.FatalError
 		if errors.As(err, &fatal) {
 			return fmt.Errorf("server refused connection (%s): %s", fatal.Event, fatal.Message)
-		}
-		return err
-	}
-	defer sess.Close()
-
-	info := sess.Info()
-	host := info.ServerHost
-	if host == "" {
-		host = "<server>"
-	}
-	if !*quiet {
-		fmt.Printf("expose %s — forwarding https://%s.%s -> http://%s\n", Version, info.Subdomain, host, upstream)
-		if info.Message != "" {
-			fmt.Println(info.Message)
-		}
-	}
-
-	if err := sess.Run(ctx); err != nil {
-		var fatal *client.FatalError
-		if errors.As(err, &fatal) {
-			return fmt.Errorf("server closed connection (%s): %s", fatal.Event, fatal.Message)
 		}
 		return err
 	}
