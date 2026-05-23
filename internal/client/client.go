@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -142,14 +143,29 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 	}
 }
 
+// ErrPeerClosed signals that the control connection ended without a fatal
+// event from the server (network blip, server bounce, normal closure).
+// RunWithRetry treats this as transient and retries.
+var ErrPeerClosed = errors.New("client: peer closed connection")
+
 // Run handles steady-state events on the control connection until ctx is
 // done, the server closes the connection, or a fatal event arrives.
+//
+// Returns:
+//   - ctx.Err() when the caller cancels.
+//   - *FatalError on a server-initiated fatal event (do not retry).
+//   - ErrPeerClosed on any other peer/transport disconnect (retry).
 func (s *Session) Run(ctx context.Context) error {
 	for {
 		env, err := s.conn.ReadEvent(ctx)
 		if err != nil {
+			// Caller cancellation wins, so RunWithRetry can distinguish
+			// "user quit" from "peer disappeared".
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if isExpectedCloseErr(err) {
-				return nil
+				return ErrPeerClosed
 			}
 			return fmt.Errorf("client: read event: %w", err)
 		}
@@ -191,6 +207,116 @@ func (s *Session) Run(ctx context.Context) error {
 		default:
 			s.opts.logf("client: ignoring unexpected event %q", env.Event)
 		}
+	}
+}
+
+// RetryOptions controls the reconnect behavior of RunWithRetry.
+//
+// MaxRetries is the number of additional connect attempts after a failure.
+// 0 uses the package default (3). A negative value disables retries.
+//
+// Backoff is the constant linear delay between attempts. 0 uses
+// DefaultBackoff. The spec calls for a constant interval; an exponential
+// backoff can be layered on later if the operator base needs it.
+type RetryOptions struct {
+	MaxRetries int
+	Backoff    time.Duration
+}
+
+// Package-default reconnect tunables. Matches the PHP client's
+// MAX_CONNECTION_RETRIES = 3 (docs/protocol.md §4.4). The 10 s backoff is a
+// reasonable middle ground for both flapping local servers and remote
+// outages; the CLI can override.
+const (
+	DefaultMaxRetries = 3
+	DefaultBackoff    = 10 * time.Second
+)
+
+// RunWithRetry orchestrates the full client lifecycle with reconnects.
+// onConnected, if non-nil, fires after every successful authenticate so
+// the CLI can print the public URL on each (re)connect.
+//
+// The loop terminates with:
+//   - ctx.Err() if the caller cancels.
+//   - *FatalError if the server sent a do-not-retry event
+//     (authenticationFailed, subdomainTaken, closeWithoutReconnect).
+//   - the last transient error wrapped with a "gave up after N retries"
+//     prefix if MaxRetries is exhausted.
+//
+// A successful (re)connect resets the retry counter, so a tunnel that
+// flaps every hour does not run out of retries.
+func RunWithRetry(ctx context.Context, opts Options, retry RetryOptions, onConnected func(protocol.Authenticated)) error {
+	if retry.MaxRetries == 0 {
+		retry.MaxRetries = DefaultMaxRetries
+	}
+	if retry.Backoff == 0 {
+		retry.Backoff = DefaultBackoff
+	}
+
+	attempt := 0
+	var lastErr error
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		sess, err := Connect(ctx, opts)
+		if err != nil {
+			var fatal *FatalError
+			if errors.As(err, &fatal) {
+				return err
+			}
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			lastErr = err
+		} else {
+			attempt = 0
+			if onConnected != nil {
+				onConnected(sess.Info())
+			}
+			runErr := sess.Run(ctx)
+			_ = sess.Close()
+
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			var fatal *FatalError
+			if errors.As(runErr, &fatal) {
+				return runErr
+			}
+			if runErr == nil {
+				// Defensive: a future refactor of Run that returns nil for
+				// a non-cancellation reason should still trigger a retry.
+				runErr = ErrPeerClosed
+			}
+			lastErr = runErr
+		}
+
+		attempt++
+		if retry.MaxRetries > 0 && attempt > retry.MaxRetries {
+			return fmt.Errorf("client: gave up after %d retries: %w", retry.MaxRetries, lastErr)
+		}
+		opts.logf("client: connection lost (%v); retrying in %s (attempt %d/%d)",
+			lastErr, retry.Backoff, attempt, retry.MaxRetries)
+		if err := waitBackoff(ctx, retry.Backoff); err != nil {
+			return err
+		}
+	}
+}
+
+func waitBackoff(ctx context.Context, d time.Duration) error {
+	if d <= 0 {
+		return nil
+	}
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-t.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
 }
 
