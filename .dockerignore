@@ -1,0 +1,31 @@
+# Anything not needed at `go build` time or in the runtime image. Smaller
+# build context = faster `docker build` and less data sent to the daemon.
+
+.git
+.github
+.gitignore
+.dockerignore
+Dockerfile*
+
+# Documentation and reference material — not needed in the image.
+docs
+LICENSE
+README.md
+
+# Test artifacts and SQLite files an operator might have produced locally.
+*.db
+*.db-wal
+*.db-shm
+*.test
+coverage.out
+coverage.txt
+
+# Editor / OS noise.
+.idea
+.vscode
+.DS_Store
+
+# Locally produced binaries (-o ./bin/...).
+bin
+dist
+out
