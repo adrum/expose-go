@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"slices"
 	"strings"
@@ -23,6 +24,7 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/adrum/expose-go/internal/protocol"
+	"github.com/adrum/expose-go/internal/ratelimit"
 	"github.com/adrum/expose-go/internal/wstransport"
 )
 
@@ -74,6 +76,19 @@ type ControlOptions struct {
 	// are allocated. When the range is zero, [50000, 60000] is used.
 	TCPPortRange [2]int
 
+	// AuthFailureLimiter, when non-nil, blocks the upgrade for source
+	// IPs that have exhausted their failed-auth budget within the
+	// limiter's sliding window. A FailureLimiter at the package zero
+	// value means "no rate limiting" — i.e. the field can be left nil
+	// to disable the check entirely.
+	AuthFailureLimiter *ratelimit.FailureLimiter
+
+	// TrustForwardedFor honors the X-Forwarded-For header when computing
+	// the source IP for AuthFailureLimiter. Set to true only when the
+	// server sits behind a trusted reverse proxy that controls the header;
+	// otherwise it lets a client spoof its IP.
+	TrustForwardedFor bool
+
 	// Logger receives structured diagnostic messages. nil disables logging.
 	Logger *slog.Logger
 }
@@ -114,6 +129,14 @@ func ControlHandler(opts ControlOptions) http.Handler {
 			http.NotFound(w, r)
 			return
 		}
+		// Reject upgrades from IPs that have burned their failed-auth budget.
+		ip := clientIP(r, opts.TrustForwardedFor)
+		if opts.AuthFailureLimiter != nil && !opts.AuthFailureLimiter.Allowed(ip) {
+			opts.log().Warn("control: blocked auth attempt from throttled ip", "ip", ip)
+			http.Error(w, "too many failed authentication attempts", http.StatusTooManyRequests)
+			return
+		}
+
 		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{
 			OriginPatterns: opts.AllowedOrigins,
 		})
@@ -128,10 +151,42 @@ func ControlHandler(opts ControlOptions) http.Handler {
 			ClientVersion: r.URL.Query().Get("version"),
 		}
 		conn := protocol.NewConn(wstransport.Wrap(ws))
-		if err := HandleControl(r.Context(), conn, auth, opts); err != nil {
-			opts.log().Warn("control: session ended", "err", err)
+		err = HandleControl(r.Context(), conn, auth, opts)
+		if err == nil {
+			return
 		}
+		// Auth failures count against the per-IP budget; transport
+		// errors (network blips, peer close) do not.
+		var authErr *AuthError
+		if errors.As(err, &authErr) {
+			opts.log().Warn("control: auth failed", "ip", ip, "reason", authErr.Reason)
+			if opts.AuthFailureLimiter != nil {
+				opts.AuthFailureLimiter.RecordFailure(ip)
+			}
+			return
+		}
+		opts.log().Warn("control: session ended", "err", err)
 	})
+}
+
+// clientIP returns the source IP for r. When trustForwardedFor is set,
+// the first entry of X-Forwarded-For wins so deployments behind a
+// trusted reverse proxy see real client IPs. Otherwise the IP comes from
+// r.RemoteAddr.
+func clientIP(r *http.Request, trustForwardedFor bool) string {
+	if trustForwardedFor {
+		if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+			if i := strings.IndexByte(fwd, ','); i > 0 {
+				return strings.TrimSpace(fwd[:i])
+			}
+			return strings.TrimSpace(fwd)
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
 }
 
 // HandleControl runs the server side of the control-channel state machine
@@ -444,13 +499,21 @@ func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.E
 	return nil
 }
 
+// AuthError is returned by HandleControl when the server emitted an
+// authenticationFailed event. Distinct from transport errors so the HTTP
+// wrapper can increment per-IP failure counters without spuriously
+// counting network blips.
+type AuthError struct{ Reason string }
+
+func (e *AuthError) Error() string { return "auth failed: " + e.Reason }
+
 // fail sends authenticationFailed with the given message and returns an
-// error to the caller.
+// *AuthError to the caller.
 func fail(ctx context.Context, conn *protocol.Conn, msg string) error {
 	if err := conn.SendEvent(ctx, protocol.EventAuthenticationFailed, protocol.Message{Message: msg}); err != nil {
 		return fmt.Errorf("send authenticationFailed (%s): %w", msg, err)
 	}
-	return errors.New(msg)
+	return &AuthError{Reason: msg}
 }
 
 // isExpectedCloseErr reports whether err represents a clean transport shutdown

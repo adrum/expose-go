@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/adrum/expose-go/internal/protocol"
+	"github.com/adrum/expose-go/internal/ratelimit"
 )
 
 // TunnelOptions configures the public-traffic catch-all.
@@ -26,6 +27,11 @@ type TunnelOptions struct {
 	// ProxyReadyTimeout bounds how long the tunnel waits for the client's
 	// proxy WS to attach after createProxy is sent. Zero defaults to 30s.
 	ProxyReadyTimeout time.Duration
+
+	// RequestLimiter, when non-nil, gates public requests per subdomain.
+	// Requests beyond the configured rate are served a 429 — the upstream
+	// is shielded from request floods.
+	RequestLimiter *ratelimit.Limiter
 
 	// Logger receives structured diagnostic messages. nil disables logging.
 	Logger *slog.Logger
@@ -64,6 +70,13 @@ func TunnelHandler(opts TunnelOptions) http.Handler {
 		site := opts.Registry.LookupSite(subdomain)
 		if site == nil {
 			http.NotFound(w, r)
+			return
+		}
+
+		if opts.RequestLimiter != nil && !opts.RequestLimiter.Allow(subdomain) {
+			opts.log().Warn("tunnel: rate-limited", "subdomain", subdomain)
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "too many requests", http.StatusTooManyRequests)
 			return
 		}
 
