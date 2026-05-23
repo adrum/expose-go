@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -488,6 +489,90 @@ func TestEndToEndTCPRejectedWithoutFlag(t *testing.T) {
 	if !errors.As(err, &fatal) || fatal.Message != "tcp_port_sharing_disabled" {
 		t.Fatalf("expected tcp_port_sharing_disabled fatal, got %v", err)
 	}
+}
+
+// TestEndToEndInspectorRecorder verifies that handleHTTPRequest reports
+// every captured exchange to the configured Recorder.
+func TestEndToEndInspectorRecorder(t *testing.T) {
+	upstream := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "captured-body")
+	})
+	rec := &countingRecorder{}
+	f := newFixture(t, upstream, "recme")
+	// Replace the session that newFixture started — we need our own
+	// Recorder option, so re-Connect with the same fixture's tunnel server.
+	f.sess.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	sess, err := client.Connect(ctx, client.Options{
+		ServerURL: f.tunnelSrv.URL,
+		Upstream:  strings.TrimPrefix(f.upstream.URL, "http://"),
+		Subdomain: "recme2",
+		Recorder:  rec,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	go sess.Run(ctx)
+
+	u, _ := url.Parse(f.tunnelSrv.URL)
+	req, _ := http.NewRequest("GET", u.String()+"/hello", nil)
+	req.Host = "recme2.example.com"
+	resp, err := f.tunnelSrv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	_, _ = io.ReadAll(resp.Body)
+
+	// Recorder gets called once per non-upgrade exchange.
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) && rec.count() == 0 {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if rec.count() != 1 {
+		t.Fatalf("Recorder.Record called %d times, want 1", rec.count())
+	}
+	got := rec.last()
+	if got.Method != "GET" || got.URI != "/hello" {
+		t.Errorf("Method=%q URI=%q", got.Method, got.URI)
+	}
+	if got.StatusCode != 200 {
+		t.Errorf("StatusCode = %d", got.StatusCode)
+	}
+	if !strings.Contains(string(got.Response), "captured-body") {
+		t.Errorf("Response missing body: %q", got.Response)
+	}
+	if got.RequestID == "" {
+		t.Error("RequestID empty")
+	}
+}
+
+type countingRecorder struct {
+	mu     sync.Mutex
+	calls  []client.RecordedExchange
+}
+
+func (r *countingRecorder) Record(_ context.Context, e client.RecordedExchange) error {
+	r.mu.Lock()
+	r.calls = append(r.calls, e)
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *countingRecorder) count() int {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return len(r.calls)
+}
+
+func (r *countingRecorder) last() client.RecordedExchange {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.calls[len(r.calls)-1]
 }
 
 func TestEndToEndUpstreamFailureProduces502(t *testing.T) {

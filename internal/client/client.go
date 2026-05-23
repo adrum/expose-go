@@ -65,8 +65,37 @@ type Options struct {
 	// Access-Control-Allow-Origin: * on every non-upgrade upstream response.
 	PreventCORS bool
 
+	// Recorder, when non-nil, captures each non-upgrade HTTP exchange for
+	// the local inspector. WS-upgrade and TCP tunnels are not recorded —
+	// their payloads have no HTTP-level structure to surface.
+	Recorder Recorder
+
 	// Logger receives diagnostic messages. nil disables logging.
 	Logger *log.Logger
+}
+
+// Recorder is the interface internal/inspector.Inspector satisfies. It
+// lives here as an interface so the client package does not depend on the
+// inspector at compile time — operators can plug in any sink they like.
+type Recorder interface {
+	Record(ctx context.Context, e RecordedExchange) error
+}
+
+// RecordedExchange is one captured HTTP request/response pair the client
+// sends to its Recorder. Bytes are the wire-form headers + body, capped
+// per-direction with Truncated set if a cap was hit.
+type RecordedExchange struct {
+	RequestID  string
+	Subdomain  string
+	Method     string
+	URI        string
+	Host       string
+	StartedAt  time.Time
+	Duration   time.Duration
+	Request    []byte
+	StatusCode int
+	Response   []byte
+	Truncated  bool
 }
 
 func (o *Options) logf(format string, args ...any) {

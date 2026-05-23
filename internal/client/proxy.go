@@ -11,6 +11,7 @@ import (
 	"net/http/httputil"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/adrum/expose-go/internal/protocol"
 	"github.com/adrum/expose-go/internal/wstransport"
@@ -142,7 +143,15 @@ func (s *Session) handleUpgrade(ctx context.Context, proxy *protocol.Conn, heade
 // handleHTTPRequest forwards a regular HTTP request via http.Client.Do so
 // we get full HTTP semantics — including correct chunked-transfer encoding
 // on either side and response header parsing for the §7.5 rewrites.
+//
+// When a Recorder is configured, this function also tees both request body
+// and response body into capped buffers and reports the captured exchange
+// on completion. Tees happen in the streaming pipeline so capture does not
+// buffer the entire body in memory beyond the cap.
 func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, parsed *http.Request) error {
+	requestHeaderBytes := serializeRequestForCapture(parsed)
+	started := time.Now()
+
 	// Feed subsequent proxy frames into a pipe so parsed.Body can read the
 	// request body as it streams.
 	bodyR, bodyW := io.Pipe()
@@ -165,6 +174,13 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 		}
 	}()
 	setRequestBody(parsed, bodyR)
+
+	// Tee the request body into a capped sink if we have a recorder.
+	var reqCap, respCap *cappedSink
+	if s.opts.Recorder != nil {
+		reqCap = newCappedSink(recordedBodyMax)
+		parsed.Body = io.NopCloser(io.TeeReader(parsed.Body, reqCap))
+	}
 
 	parsed.RequestURI = ""
 	parsed.URL.Scheme = "http"
@@ -189,6 +205,11 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 		return fmt.Errorf("send response headers: %w", err)
 	}
 
+	if s.opts.Recorder != nil {
+		respCap = newCappedSink(recordedBodyMax)
+		respCap.Write(hdr.Bytes())
+	}
+
 	// Stream the body — resp.Body handles Content-Length, chunked, and
 	// close-delimited bodies correctly. We send the decoded bytes; the
 	// server side writes them straight to the public conn, which is fine
@@ -201,17 +222,114 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 			frame := make([]byte, n)
 			copy(frame, buf[:n])
 			if werr := proxy.SendBinary(ctx, frame); werr != nil {
+				s.recordExchange(ctx, parsed, started, requestHeaderBytes, reqCap, resp.StatusCode, respCap)
 				return werr
+			}
+			if respCap != nil {
+				respCap.Write(frame)
 			}
 		}
 		if err == io.EOF {
+			s.recordExchange(ctx, parsed, started, requestHeaderBytes, reqCap, resp.StatusCode, respCap)
 			return nil
 		}
 		if err != nil {
+			s.recordExchange(ctx, parsed, started, requestHeaderBytes, reqCap, resp.StatusCode, respCap)
 			return err
 		}
 	}
 }
+
+const recordedBodyMax = 1 << 20 // 1 MiB, matches docs/protocol.md §11
+
+// recordExchange ships one captured request/response pair to the configured
+// Recorder. The function is best-effort: a recorder failure does not
+// propagate into the tunnel path.
+func (s *Session) recordExchange(ctx context.Context, parsed *http.Request, started time.Time, reqHeaders []byte, reqBody *cappedSink, status int, respCap *cappedSink) {
+	if s.opts.Recorder == nil {
+		return
+	}
+	var requestBytes []byte
+	if reqBody != nil {
+		requestBytes = append(reqHeaders, reqBody.Bytes()...)
+	} else {
+		requestBytes = reqHeaders
+	}
+	var responseBytes []byte
+	if respCap != nil {
+		responseBytes = respCap.Bytes()
+	}
+	truncated := false
+	if reqBody != nil && reqBody.Truncated() {
+		truncated = true
+	}
+	if respCap != nil && respCap.Truncated() {
+		truncated = true
+	}
+	_ = s.opts.Recorder.Record(ctx, RecordedExchange{
+		RequestID:  parsed.Header.Get("X-Expose-Request-ID"),
+		Subdomain:  s.info.Subdomain,
+		Method:     parsed.Method,
+		URI:        parsed.URL.RequestURI(),
+		Host:       parsed.Host,
+		StartedAt:  started,
+		Duration:   time.Since(started),
+		Request:    requestBytes,
+		StatusCode: status,
+		Response:   responseBytes,
+		Truncated:  truncated,
+	})
+}
+
+// serializeRequestForCapture re-emits the request line + headers so the
+// captured Request bytes are the on-the-wire form, not the parsed form.
+// We pull from parsed.Header / parsed.Host rather than the original frame
+// because parsed may have been mutated (e.g. for upstream targeting).
+func serializeRequestForCapture(r *http.Request) []byte {
+	var buf bytes.Buffer
+	fmt.Fprintf(&buf, "%s %s HTTP/1.1\r\n", r.Method, r.URL.RequestURI())
+	fmt.Fprintf(&buf, "Host: %s\r\n", r.Host)
+	for k, vs := range r.Header {
+		if strings.EqualFold(k, "Host") {
+			continue
+		}
+		for _, v := range vs {
+			fmt.Fprintf(&buf, "%s: %s\r\n", k, v)
+		}
+	}
+	buf.WriteString("\r\n")
+	return buf.Bytes()
+}
+
+// cappedSink is a write-only buffer that stops accepting bytes after max
+// is reached, reporting that fact via Truncated.
+type cappedSink struct {
+	buf       bytes.Buffer
+	max       int
+	truncated bool
+}
+
+func newCappedSink(max int) *cappedSink {
+	return &cappedSink{max: max}
+}
+
+func (c *cappedSink) Write(p []byte) (int, error) {
+	if c.buf.Len() >= c.max {
+		c.truncated = true
+		return len(p), nil
+	}
+	space := c.max - c.buf.Len()
+	if space >= len(p) {
+		c.buf.Write(p)
+		return len(p), nil
+	}
+	c.buf.Write(p[:space])
+	c.truncated = true
+	return len(p), nil
+}
+
+func (c *cappedSink) Bytes() []byte   { return c.buf.Bytes() }
+func (c *cappedSink) Truncated() bool { return c.truncated }
 
 // setRequestBody wires parsed.Body to read from src in a way that respects
 // the inbound request's framing. http.Client.Do then re-frames it on the
