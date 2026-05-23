@@ -3,6 +3,7 @@ package inspector
 import (
 	"context"
 	"database/sql"
+	_ "embed"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -123,20 +124,12 @@ func (i *Inspector) handleClear(w http.ResponseWriter, r *http.Request) {
 }
 
 func (i *Inspector) handleIndex(w http.ResponseWriter, r *http.Request) {
-	// Minimal HTML stub — operators are expected to curl /api/logs for
-	// detail. Replacing this with a richer UI is a follow-up.
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	fmt.Fprint(w, `<!doctype html>
-<title>expose inspector</title>
-<style>body{font:14px system-ui;margin:2rem;color:#1a1a1a}code{background:#f4f4f5;padding:.1rem .35rem;border-radius:3px}</style>
-<h1>expose inspector</h1>
-<p>Captured HTTP requests (most recent 100). The JSON API:</p>
-<ul>
-  <li><code>GET /api/logs</code> — list, newest first</li>
-  <li><code>GET /api/log/{id}</code> — full entry with request and response bytes</li>
-  <li><code>GET /api/logs/clear</code> — wipe everything</li>
-</ul>`)
+	w.Write(indexHTML)
 }
+
+//go:embed views/index.html
+var indexHTML []byte
 
 // listenLoopback binds 127.0.0.1:port with up to portTries-1 fall-throughs
 // to the next port. Returns the first listener that bound.
