@@ -19,6 +19,7 @@ import (
 
 	"github.com/adrum/expose-go/internal/admin"
 	"github.com/adrum/expose-go/internal/adminauth"
+	"github.com/adrum/expose-go/internal/ratelimit"
 	"github.com/adrum/expose-go/internal/server"
 	"github.com/adrum/expose-go/internal/sqlstore"
 )
@@ -49,6 +50,12 @@ func run() error {
 		tcpPortMax  = flag.Int("tcp-port-max", 60000, "high end (inclusive) of the TCP port range used to allocate shared_port")
 		logFormat   = flag.String("log-format", "text", "log output format: text or json")
 		logLevel    = flag.String("log-level", "info", "minimum log level: debug, info, warn, error")
+		// Rate limiting.
+		publicRPS         = flag.Float64("public-rps", 0, "per-subdomain public-traffic rate limit in requests/second (0 = unlimited)")
+		publicBurst       = flag.Int("public-burst", 0, "per-subdomain public-traffic burst size (0 = same as -public-rps)")
+		authBurst         = flag.Int("auth-failure-burst", 10, "failed auth attempts allowed per source IP within -auth-failure-window before throttling (0 = unlimited)")
+		authWindow        = flag.Duration("auth-failure-window", 5*time.Minute, "sliding window for -auth-failure-burst")
+		trustForwardedFor = flag.Bool("trust-forwarded-for", false, "honor the X-Forwarded-For header when computing source IPs (only safe behind a trusted reverse proxy)")
 		adminUser     = flag.String("admin-user", "", "if set with -admin-pass, require HTTP Basic auth on the admin dashboard")
 		adminPass     = flag.String("admin-pass", "", "see -admin-user")
 		oidcIssuer    = flag.String("oidc-issuer", "", "if set, protect the admin with OIDC against this provider's issuer URL")
@@ -133,6 +140,22 @@ func run() error {
 		fmt.Printf("admin dashboard protected by HTTP Basic (-admin-user=%s)\n", *adminUser)
 	}
 
+	var authLimiter *ratelimit.FailureLimiter
+	if *authBurst > 0 {
+		authLimiter = ratelimit.NewFailureLimiter(*authBurst, *authWindow)
+	}
+	var publicLimiter *ratelimit.Limiter
+	if *publicRPS > 0 {
+		burst := *publicBurst
+		if burst <= 0 {
+			burst = int(*publicRPS)
+			if burst < 1 {
+				burst = 1
+			}
+		}
+		publicLimiter = ratelimit.NewLimiter(*publicRPS, burst, 30*time.Minute)
+	}
+
 	control := server.ControlHandler(server.ControlOptions{
 		Hostname:                *hostname,
 		WelcomeMessage:          "Thank you for using expose.",
@@ -143,12 +166,15 @@ func run() error {
 		MaximumConnectionLength: *maxConnLen,
 		AllowTCPPortSharing:     *allowTCP,
 		TCPPortRange:            [2]int{*tcpPortMin, *tcpPortMax},
+		AuthFailureLimiter:      authLimiter,
+		TrustForwardedFor:       *trustForwardedFor,
 		Logger:                  logger,
 	})
 	tunnel := server.TunnelHandler(server.TunnelOptions{
-		Registry: registry,
-		Hostname: *hostname,
-		Logger:   logger,
+		Registry:       registry,
+		Hostname:       *hostname,
+		RequestLimiter: publicLimiter,
+		Logger:         logger,
 	})
 
 	root := http.NewServeMux()
