@@ -280,6 +280,109 @@ func TestEndToEndWebSocketUpgrade(t *testing.T) {
 	}
 }
 
+// TestEndToEndLocationRewrite verifies docs/protocol.md §7.5: a Location
+// header from the upstream that points at the local upstream is rewritten
+// to the public tunnel URL.
+func TestEndToEndLocationRewrite(t *testing.T) {
+	// Capture the upstream URL so the handler can return a fully-qualified
+	// Location pointing at its own local listener — the typical "leaky"
+	// upstream behavior that motivates §7.5.
+	var upstreamURL string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, upstreamURL+"/dashboard", http.StatusFound)
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamURL = upstream.URL
+	upstreamHost := strings.TrimPrefix(upstream.URL, "http://")
+
+	reg := server.NewRegistry()
+	mux := http.NewServeMux()
+	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{
+		Hostname: "example.com", Registry: reg,
+	}))
+	mux.Handle("/", server.TunnelHandler(server.TunnelOptions{
+		Registry: reg, Hostname: "example.com",
+	}))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, client.Options{
+		ServerURL:    srv.URL,
+		Upstream:     upstreamHost,
+		Subdomain:    "redir",
+		PublicScheme: "https",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	go sess.Run(ctx)
+
+	noFollow := *srv.Client()
+	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	u, _ := url.Parse(srv.URL)
+	req, _ := http.NewRequest("GET", u.String(), nil)
+	req.Host = "redir.example.com"
+	resp, err := noFollow.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusFound {
+		t.Fatalf("status = %d", resp.StatusCode)
+	}
+	got := resp.Header.Get("Location")
+	want := "https://redir.example.com/dashboard"
+	if got != want {
+		t.Fatalf("Location = %q, want %q", got, want)
+	}
+}
+
+// TestEndToEndPreventCORS verifies the optional CORS injection.
+func TestEndToEndPreventCORS(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	}))
+	t.Cleanup(upstream.Close)
+
+	reg := server.NewRegistry()
+	mux := http.NewServeMux()
+	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{Hostname: "example.com", Registry: reg}))
+	mux.Handle("/", server.TunnelHandler(server.TunnelOptions{Registry: reg, Hostname: "example.com"}))
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, client.Options{
+		ServerURL:   srv.URL,
+		Upstream:    strings.TrimPrefix(upstream.URL, "http://"),
+		Subdomain:   "cors",
+		PreventCORS: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sess.Close()
+	go sess.Run(ctx)
+
+	req, _ := http.NewRequest("GET", srv.URL+"/", nil)
+	req.Host = "cors.example.com"
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
+		t.Fatalf("Access-Control-Allow-Origin = %q, want *", got)
+	}
+}
+
 func TestEndToEndUpstreamFailureProduces502(t *testing.T) {
 	// Point client at a port nothing is listening on.
 	reg := server.NewRegistry()

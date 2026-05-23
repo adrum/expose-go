@@ -1,24 +1,45 @@
 package client
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"strings"
 
 	"github.com/adrum/expose-go/internal/protocol"
 	"github.com/adrum/expose-go/internal/wstransport"
 )
 
-// handleProxy opens a fresh proxy WS, registers it against the given
-// request_id, dials the local upstream over TCP, and runs a bidirectional
-// byte pipe between the proxy WS frames and the upstream connection.
+// upstreamClient is the http.Client used to forward non-upgrade tunnel
+// requests to the local upstream. CheckRedirect returns ErrUseLastResponse
+// so the upstream's 3xx flows back to the public caller verbatim instead
+// of being followed; Timeout is zero so SSE / long downloads are not cut
+// off mid-stream.
+var upstreamClient = &http.Client{
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// handleProxy opens a fresh proxy WS, registers it against the request_id
+// from a createProxy event, and forwards the public request to the local
+// upstream. Two modes:
 //
-// Treating the upstream as a raw TCP socket — rather than using
-// http.Client.Do — is what makes WebSocket upgrades work transparently:
-// the upstream's 101 Switching Protocols response and the subsequent
-// WebSocket frames are just bytes on the same socket, and the proxy WS
-// carries them like any other payload (docs/protocol.md §8).
+//   - WebSocket upgrade requests (`Upgrade: websocket`) get raw byte
+//     forwarding — the upstream's 101 Switching Protocols response and
+//     post-upgrade frames flow as opaque proxy frames in both directions
+//     (docs/protocol.md §8).
+//
+//   - Everything else goes through http.Client.Do so we can rewrite
+//     response headers per docs/protocol.md §7.5 — Location URLs pointing
+//     at the local upstream become public tunnel URLs, and optionally
+//     Access-Control-Allow-Origin is injected when PreventCORS is on.
 func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) error {
 	transport, _, err := wstransport.Dial(ctx, s.ctrlURL, http.Header{"X-Expose-Control": []string{"enabled"}})
 	if err != nil {
@@ -35,10 +56,32 @@ func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) erro
 	}
 	proxy.BindRequest(cp.RequestID)
 
-	// Dial the upstream over plain TCP. If this fails the public caller
-	// gets a synthetic 502 — the PHP reference silently swallows upstream
-	// errors (docs/protocol.md §12 item 6); we deliberately diverge so
-	// the caller does not hang.
+	// The first frame is the serialized request headers (the server emits
+	// serializeRequestHeaders as a single binary frame).
+	kind, headerBytes, err := proxy.ReadFrame(ctx)
+	if err != nil {
+		return fmt.Errorf("read request headers: %w", err)
+	}
+	if kind != protocol.FrameBinary {
+		return fmt.Errorf("expected binary request frame, got %v", kind)
+	}
+
+	parsed, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(headerBytes)))
+	if err != nil {
+		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, "expose: parse request: "+err.Error())
+	}
+
+	if isWebSocketUpgrade(parsed) {
+		return s.handleUpgrade(ctx, proxy, headerBytes)
+	}
+	return s.handleHTTPRequest(ctx, proxy, parsed)
+}
+
+// handleUpgrade forwards a WebSocket upgrade end-to-end via raw bytes.
+// After writing the original request headers to the upstream, both
+// directions are pure byte pipes — the 101 response and subsequent WS
+// frames travel through the proxy WS as opaque bytes.
+func (s *Session) handleUpgrade(ctx context.Context, proxy *protocol.Conn, headerBytes []byte) error {
 	dialer := net.Dialer{}
 	upstream, err := dialer.DialContext(ctx, "tcp", s.opts.Upstream)
 	if err != nil {
@@ -46,14 +89,14 @@ func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) erro
 	}
 	defer upstream.Close()
 
-	// Bidirectional pipe. Either direction's exit (peer close, write
-	// failure, ctx cancel) signals the other to tear down via the deferred
-	// Close calls above.
+	if _, err := upstream.Write(headerBytes); err != nil {
+		return fmt.Errorf("write headers to upstream: %w", err)
+	}
+
 	errs := make(chan error, 2)
 
-	// proxy → upstream: write each binary frame to the upstream socket.
-	// The first frame is the wire-form HTTP request headers; subsequent
-	// frames are body bytes and, post-upgrade, WS frames.
+	// proxy → upstream: forward subsequent proxy frames (request body and
+	// post-upgrade WS frames) as raw bytes.
 	go func() {
 		for {
 			kind, data, err := proxy.ReadFrame(ctx)
@@ -71,8 +114,8 @@ func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) erro
 		}
 	}()
 
-	// upstream → proxy: forward raw bytes (response headers, body, and
-	// post-101 WS frames) as binary proxy frames.
+	// upstream → proxy: forward raw bytes (101 + headers initially, then
+	// WS frames) as binary proxy frames.
 	go func() {
 		buf := make([]byte, 64*1024)
 		for {
@@ -94,6 +137,186 @@ func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) erro
 
 	<-errs
 	return nil
+}
+
+// handleHTTPRequest forwards a regular HTTP request via http.Client.Do so
+// we get full HTTP semantics — including correct chunked-transfer encoding
+// on either side and response header parsing for the §7.5 rewrites.
+func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, parsed *http.Request) error {
+	// Feed subsequent proxy frames into a pipe so parsed.Body can read the
+	// request body as it streams.
+	bodyR, bodyW := io.Pipe()
+	bodyCtx, cancelBody := context.WithCancel(ctx)
+	defer cancelBody()
+	go func() {
+		defer bodyW.Close()
+		for {
+			kind, data, err := proxy.ReadFrame(bodyCtx)
+			if err != nil {
+				_ = bodyW.CloseWithError(err)
+				return
+			}
+			if kind != protocol.FrameBinary {
+				continue
+			}
+			if _, err := bodyW.Write(data); err != nil {
+				return
+			}
+		}
+	}()
+	setRequestBody(parsed, bodyR)
+
+	parsed.RequestURI = ""
+	parsed.URL.Scheme = "http"
+	parsed.URL.Host = s.opts.Upstream
+
+	resp, err := upstreamClient.Do(parsed.WithContext(ctx))
+	if err != nil {
+		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, "expose: upstream: "+err.Error())
+	}
+	defer resp.Body.Close()
+
+	s.rewriteResponseHeaders(resp)
+
+	// Send status + headers as one frame.
+	var hdr bytes.Buffer
+	fmt.Fprintf(&hdr, "HTTP/%d.%d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.Status)
+	if err := resp.Header.Write(&hdr); err != nil {
+		return fmt.Errorf("write response headers: %w", err)
+	}
+	hdr.WriteString("\r\n")
+	if err := proxy.SendBinary(ctx, hdr.Bytes()); err != nil {
+		return fmt.Errorf("send response headers: %w", err)
+	}
+
+	// Stream the body — resp.Body handles Content-Length, chunked, and
+	// close-delimited bodies correctly. We send the decoded bytes; the
+	// server side writes them straight to the public conn, which is fine
+	// because the response headers carry Content-Length / Transfer-Encoding
+	// that the public client will use to delimit.
+	buf := make([]byte, 64*1024)
+	for {
+		n, err := resp.Body.Read(buf)
+		if n > 0 {
+			frame := make([]byte, n)
+			copy(frame, buf[:n])
+			if werr := proxy.SendBinary(ctx, frame); werr != nil {
+				return werr
+			}
+		}
+		if err == io.EOF {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+// setRequestBody wires parsed.Body to read from src in a way that respects
+// the inbound request's framing. http.Client.Do then re-frames it on the
+// way to the upstream.
+func setRequestBody(parsed *http.Request, src io.Reader) {
+	switch {
+	case parsed.ContentLength > 0:
+		parsed.Body = io.NopCloser(io.LimitReader(src, parsed.ContentLength))
+	case parsed.ContentLength == 0 && !hasChunkedTE(parsed):
+		parsed.Body = http.NoBody
+	default:
+		// Chunked or unknown length. The bytes coming through src are
+		// chunked-encoded; decode them so Client.Do can re-encode for the
+		// upstream connection.
+		parsed.Body = io.NopCloser(httputil.NewChunkedReader(src))
+		// Body is now plain bytes — let Client.Do decide encoding.
+		parsed.TransferEncoding = nil
+	}
+}
+
+func hasChunkedTE(r *http.Request) bool {
+	for _, te := range r.TransferEncoding {
+		if strings.EqualFold(te, "chunked") {
+			return true
+		}
+	}
+	return false
+}
+
+// isWebSocketUpgrade reports whether r is an HTTP/1.1 upgrade request for
+// the WebSocket protocol. Both Connection: Upgrade and Upgrade: websocket
+// must be present per RFC 6455 §4.2.1.
+func isWebSocketUpgrade(r *http.Request) bool {
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, tok := range strings.Split(r.Header.Get("Connection"), ",") {
+		if strings.EqualFold(strings.TrimSpace(tok), "upgrade") {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteResponseHeaders applies the docs/protocol.md §7.5 rewrites:
+// Location URLs pointing at the local upstream are rewritten to the
+// public tunnel URL, and Access-Control-Allow-Origin is set to "*" if
+// the session has PreventCORS enabled.
+func (s *Session) rewriteResponseHeaders(resp *http.Response) {
+	if loc := resp.Header.Get("Location"); loc != "" {
+		if rewritten := s.rewriteLocation(loc); rewritten != "" {
+			resp.Header.Set("Location", rewritten)
+		}
+	}
+	if s.opts.PreventCORS {
+		resp.Header.Set("Access-Control-Allow-Origin", "*")
+	}
+}
+
+// rewriteLocation rewrites a Location header value pointing at the local
+// upstream into the public tunnel URL. Returns "" if the value is not an
+// absolute URL or if it does not point at the local upstream — relative
+// Locations and references to other hosts are left untouched.
+func (s *Session) rewriteLocation(loc string) string {
+	u, err := url.Parse(loc)
+	if err != nil || !u.IsAbs() {
+		return ""
+	}
+	if !isLocalUpstreamHost(u.Host, s.opts.Upstream) {
+		return ""
+	}
+	scheme := s.opts.PublicScheme
+	if scheme == "" {
+		scheme = "https"
+	}
+	u.Scheme = scheme
+	u.Host = s.publicHost()
+	return u.String()
+}
+
+func (s *Session) publicHost() string {
+	if s.info.ServerHost == "" {
+		return s.info.Subdomain
+	}
+	return s.info.Subdomain + "." + s.info.ServerHost
+}
+
+// isLocalUpstreamHost reports whether host (from a URL) points at the
+// configured local upstream. Matches the literal upstream value as well
+// as localhost / 127.0.0.1 on the same port — covering the common cases
+// where the upstream redirects to its own loopback address.
+func isLocalUpstreamHost(host, upstream string) bool {
+	if host == upstream {
+		return true
+	}
+	upHost, upPort, _ := net.SplitHostPort(upstream)
+	locHost, locPort, lerr := net.SplitHostPort(host)
+	if lerr != nil {
+		locHost = host
+		locPort = ""
+	}
+	if upPort != "" && locPort != "" && upPort != locPort {
+		return false
+	}
+	return locHost == "localhost" || locHost == "127.0.0.1" || locHost == upHost
 }
 
 // writeErrorResponse synthesizes a minimal HTTP/1.1 response and ships it

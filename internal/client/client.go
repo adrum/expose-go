@@ -46,6 +46,16 @@ type Options struct {
 	// ServerHost optionally requests a custom server_host (Pro whitelabel).
 	ServerHost string
 
+	// PublicScheme is the scheme of public URLs the server exposes
+	// ("http" or "https"). Used when rewriting Location headers on upstream
+	// responses from a local URL to the public tunnel URL. Defaults to
+	// "https" if empty.
+	PublicScheme string
+
+	// PreventCORS, when true, makes the client inject
+	// Access-Control-Allow-Origin: * on every non-upgrade upstream response.
+	PreventCORS bool
+
 	// Logger receives diagnostic messages. nil disables logging.
 	Logger *log.Logger
 }

@@ -94,7 +94,8 @@ func runShare(args []string) error {
 		token      = fs.String("token", "", "auth token (defaults to config)")
 		subdomain  = fs.String("subdomain", "", "requested subdomain")
 		serverHost = fs.String("server-host", "", "custom server_host (Pro whitelabel)")
-		quiet      = fs.Bool("quiet", false, "suppress informational log output")
+		quiet       = fs.Bool("quiet", false, "suppress informational log output")
+		preventCORS = fs.Bool("prevent-cors", false, "inject Access-Control-Allow-Origin: * on upstream responses")
 	)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: expose share [flags] <local-host>\n\nflags:\n")
@@ -148,13 +149,15 @@ func runShare(args []string) error {
 	}
 
 	err = client.RunWithRetry(ctx, client.Options{
-		ServerURL:  serverURL,
-		AuthToken:  resolvedToken,
-		Version:    Version,
-		Upstream:   upstream,
-		Subdomain:  *subdomain,
-		ServerHost: *serverHost,
-		Logger:     logger,
+		ServerURL:    serverURL,
+		AuthToken:    resolvedToken,
+		Version:      Version,
+		Upstream:     upstream,
+		Subdomain:    *subdomain,
+		ServerHost:   *serverHost,
+		PublicScheme: publicSchemeFor(serverURL),
+		PreventCORS:  *preventCORS,
+		Logger:       logger,
 	}, client.RetryOptions{}, announce)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
@@ -196,6 +199,17 @@ func resolveServer(flagVal string, cfg config.Config) (string, error) {
 		return serverSpecURL(spec), nil
 	}
 	return "", fmt.Errorf("server %q is neither a URL, host:port, nor a configured server name", flagVal)
+}
+
+// publicSchemeFor returns the scheme of public URLs implied by the server
+// URL: wss:// implies the server fronts public traffic with HTTPS, ws://
+// implies plain HTTP. Used to rewrite Location headers from a local URL
+// to the public tunnel URL with the correct scheme.
+func publicSchemeFor(serverURL string) string {
+	if strings.HasPrefix(serverURL, "wss://") || strings.HasPrefix(serverURL, "https://") {
+		return "https"
+	}
+	return "http"
 }
 
 func serverSpecURL(spec config.ServerSpec) string {
