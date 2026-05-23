@@ -49,6 +49,8 @@ func dispatch(args []string) error {
 	switch args[0] {
 	case "share":
 		return runShare(args[1:])
+	case "share-port":
+		return runSharePort(args[1:])
 	case "token":
 		return runToken(args[1:])
 	case "default-server":
@@ -75,6 +77,7 @@ func dispatch(args []string) error {
 func printRootUsage() {
 	fmt.Fprintln(os.Stderr, `usage:
   expose share [flags] <local-host>     open a tunnel (default when no subcommand matches)
+  expose share-port [flags] <local-port> expose a raw TCP port through the server's TCP range
   expose token <new-token>              persist a new auth token
   expose default-server [<name>]        set (or clear) the default server
   expose default-domain [<domain>]      set (or clear) the default custom domain
@@ -162,6 +165,90 @@ func runShare(args []string) error {
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil // user quit
+		}
+		var fatal *client.FatalError
+		if errors.As(err, &fatal) {
+			return fmt.Errorf("server refused connection (%s): %s", fatal.Event, fatal.Message)
+		}
+		return err
+	}
+	return nil
+}
+
+func runSharePort(args []string) error {
+	fs := flag.NewFlagSet("expose share-port", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	var (
+		server = fs.String("server", "", "expose-server URL or named server from config")
+		token  = fs.String("token", "", "auth token (defaults to config)")
+		quiet  = fs.Bool("quiet", false, "suppress informational log output")
+	)
+	fs.Usage = func() {
+		fmt.Fprintf(fs.Output(), "usage: expose share-port [flags] <local-port>\n\nflags:\n")
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		fs.Usage()
+		return errors.New("exactly one positional argument is required (local port)")
+	}
+	port, err := strconv.Atoi(fs.Arg(0))
+	if err != nil || port <= 0 || port > 65535 {
+		return fmt.Errorf("local-port must be a TCP port number 1-65535, got %q", fs.Arg(0))
+	}
+
+	cfg, loc, err := config.Load()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "expose: warning: ignoring %s: %v\n", loc.Path, err)
+		cfg = config.Default()
+	}
+	resolvedToken := *token
+	if resolvedToken == "" {
+		resolvedToken = cfg.AuthToken
+	}
+	serverURL, err := resolveServer(*server, cfg)
+	if err != nil {
+		return err
+	}
+
+	logger := log.New(os.Stderr, "[expose] ", log.LstdFlags)
+	if *quiet {
+		logger = log.New(os.Stderr, "", 0)
+		logger.SetOutput(devNull{})
+	}
+
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	announce := func(info protocol.Authenticated) {
+		if *quiet {
+			return
+		}
+		host := info.ServerHost
+		if host == "" {
+			host = "<server>"
+		}
+		fmt.Printf("expose %s — forwarding tcp://%s:%d -> 127.0.0.1:%d\n",
+			Version, host, info.SharedPort, info.Port)
+		if info.Message != "" {
+			fmt.Println(info.Message)
+		}
+	}
+
+	err = client.RunWithRetry(ctx, client.Options{
+		ServerURL:  serverURL,
+		AuthToken:  resolvedToken,
+		Version:    Version,
+		TunnelType: "tcp",
+		LocalPort:  port,
+		Upstream:   "127.0.0.1:" + strconv.Itoa(port),
+		Logger:     logger,
+	}, client.RetryOptions{}, announce)
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			return nil
 		}
 		var fatal *client.FatalError
 		if errors.As(err, &fatal) {

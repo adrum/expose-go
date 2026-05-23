@@ -44,6 +44,9 @@ func run() error {
 		maxConns    = flag.Int("seed-max-connections", 0, "per-user active connection cap for the seeded user (0 = unlimited)")
 		reservedRaw = flag.String("reserved-subdomains", "", "comma-separated subdomains that clients cannot claim")
 		maxConnLen  = flag.Duration("max-connection-length", 0, "force-close authenticated tunnels after this duration (0 = unlimited)")
+		allowTCP    = flag.Bool("allow-tcp", false, "allow type=tcp tunnels (clients still need can_share_tcp_ports)")
+		tcpPortMin  = flag.Int("tcp-port-min", 50000, "low end (inclusive) of the TCP port range used to allocate shared_port")
+		tcpPortMax  = flag.Int("tcp-port-max", 60000, "high end (inclusive) of the TCP port range used to allocate shared_port")
 		adminUser     = flag.String("admin-user", "", "if set with -admin-pass, require HTTP Basic auth on the admin dashboard")
 		adminPass     = flag.String("admin-pass", "", "see -admin-user")
 		oidcIssuer    = flag.String("oidc-issuer", "", "if set, protect the admin with OIDC against this provider's issuer URL")
@@ -133,6 +136,8 @@ func run() error {
 		Users:                   store,
 		ReservedSubdomains:      reserved,
 		MaximumConnectionLength: *maxConnLen,
+		AllowTCPPortSharing:     *allowTCP,
+		TCPPortRange:            [2]int{*tcpPortMin, *tcpPortMax},
 		Logger:                  logger,
 	})
 	tunnel := server.TunnelHandler(server.TunnelOptions{
