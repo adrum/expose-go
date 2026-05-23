@@ -23,41 +23,47 @@ type Site struct {
 }
 
 // Pending is a public HTTP request waiting for the client's proxy WS to
-// attach and stream a response. Created by the tunnel handler and consumed
-// by the proxy-WS dispatcher.
+// attach. Once the proxy attaches, runProxyConnection takes ownership of
+// the hijacked public connection and runs a bidirectional byte pipe between
+// PublicReader / PublicWriter and the proxy WS frames. This is opaque-byte
+// piping per docs/protocol.md §7 / §8, so an Upgrade: websocket request
+// followed by a 101 and post-upgrade frames flows through identically to a
+// vanilla GET / POST.
 //
 // HeaderBytes carries the serialized request line + headers (ending in
-// \r\n\r\n). Body is the streaming request body and may be nil when the
-// request has none; the proxy goroutine reads from it and forwards bytes
-// as additional binary frames so large uploads do not buffer in memory.
+// \r\n\r\n) that the server emits as the first proxy frame after attach.
 type Pending struct {
-	RequestID   string
-	Subdomain   string
-	ClientID    string
-	HeaderBytes []byte
-	Body        io.Reader
+	RequestID    string
+	Subdomain    string
+	ClientID     string
+	HeaderBytes  []byte
+	PublicReader io.Reader
+	PublicWriter io.Writer
 
-	ready     chan struct{}
-	pr        *io.PipeReader
-	pw        *io.PipeWriter
-	closeOnce sync.Once
+	publicCloser io.Closer
+	ready        chan struct{}
+	done         chan struct{}
+	closeOnce    sync.Once
+	doneOnce     sync.Once
 }
 
-func newPending(requestID, subdomain, clientID string, header []byte, body io.Reader) *Pending {
-	pr, pw := io.Pipe()
+// newPending wires together a pending request. publicCloser is closed by
+// MarkDone so any in-flight io on the hijacked connection unblocks.
+func newPending(requestID, subdomain, clientID string, header []byte, reader io.Reader, writer io.Writer, closer io.Closer) *Pending {
 	return &Pending{
-		RequestID:   requestID,
-		Subdomain:   subdomain,
-		ClientID:    clientID,
-		HeaderBytes: header,
-		Body:        body,
-		ready:       make(chan struct{}),
-		pr:          pr,
-		pw:          pw,
+		RequestID:    requestID,
+		Subdomain:    subdomain,
+		ClientID:     clientID,
+		HeaderBytes:  header,
+		PublicReader: reader,
+		PublicWriter: writer,
+		publicCloser: closer,
+		ready:        make(chan struct{}),
+		done:         make(chan struct{}),
 	}
 }
 
-// MarkReady signals that the proxy WS has attached and the request is in flight.
+// MarkReady signals that the proxy WS has attached and the pipe is live.
 func (p *Pending) MarkReady() { close(p.ready) }
 
 // WaitReady blocks until MarkReady is called or ctx is cancelled.
@@ -70,26 +76,29 @@ func (p *Pending) WaitReady(ctx context.Context) error {
 	}
 }
 
-// WriteResponseChunk appends a chunk of the proxy's response stream.
-func (p *Pending) WriteResponseChunk(b []byte) error {
-	_, err := p.pw.Write(b)
-	return err
+// Done is closed once the proxy handler exits and the hijacked conn has
+// been closed. The tunnel handler blocks on this so the http.ServeHTTP
+// stack frame outlives the in-flight tunnel — losing it would let Go's
+// HTTP server prune the connection bookkeeping while bytes are still flowing.
+func (p *Pending) Done() <-chan struct{} { return p.done }
+
+// MarkDone closes the public connection (unblocking any pending reader or
+// writer) and signals Done. Safe to call multiple times.
+func (p *Pending) MarkDone() {
+	p.doneOnce.Do(func() {
+		p.closePublic()
+		close(p.done)
+	})
 }
 
-// CloseResponse marks the response stream as complete (proxy WS closed).
-func (p *Pending) CloseResponse() {
-	p.closeOnce.Do(func() { _ = p.pw.Close() })
+// closePublic releases the underlying hijacked connection.
+func (p *Pending) closePublic() {
+	p.closeOnce.Do(func() {
+		if p.publicCloser != nil {
+			_ = p.publicCloser.Close()
+		}
+	})
 }
-
-// FailResponse closes the pipe with an error so the public handler unblocks
-// and can surface a 502.
-func (p *Pending) FailResponse(err error) {
-	p.closeOnce.Do(func() { _ = p.pw.CloseWithError(err) })
-}
-
-// ResponseReader returns the read side of the response pipe. The reader
-// produces raw HTTP/1.1 response bytes streamed from the proxy WS.
-func (p *Pending) ResponseReader() io.Reader { return p.pr }
 
 // Registry tracks active sites and pending requests. Safe for concurrent use.
 type Registry struct {

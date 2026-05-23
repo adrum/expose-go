@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
+	"strings"
 	"testing"
 	"time"
 )
@@ -38,8 +40,6 @@ func TestRegistryDisconnectSubdomain(t *testing.T) {
 	if r.DisconnectSubdomain("missing") {
 		t.Fatal("expected false for unknown subdomain")
 	}
-	// Real Control conns close on Close(); the fake transport in registry
-	// tests doesn't have one, so test only the lookup path here.
 }
 
 func TestRegistryRemoveSiteOnlyMatchingClient(t *testing.T) {
@@ -61,7 +61,7 @@ func TestRegistryRemoveSiteOnlyMatchingClient(t *testing.T) {
 
 func TestRegistryTakePendingIsOneShot(t *testing.T) {
 	r := NewRegistry()
-	p := newPending("req-1", "abc", "c1", []byte("hello"), nil)
+	p := newPending("req-1", "abc", "c1", []byte("hello"), strings.NewReader(""), io.Discard, nopCloser{})
 	if err := r.AddPending(p); err != nil {
 		t.Fatal(err)
 	}
@@ -74,24 +74,50 @@ func TestRegistryTakePendingIsOneShot(t *testing.T) {
 	}
 }
 
-func TestPendingResponsePipe(t *testing.T) {
-	p := newPending("r", "s", "c", nil, nil)
+// TestPendingMarkDoneClosesConn proves the public-side teardown contract:
+// after MarkDone, the io.Closer passed at construction is closed and any
+// pending pipe reader unblocks. This is what lets the tunnel handler safely
+// return once the proxy goroutine is done.
+func TestPendingMarkDoneClosesConn(t *testing.T) {
+	a, b := net.Pipe()
+	defer b.Close()
+	p := newPending("r", "s", "c", nil, a, a, a)
+
+	doneRead := make(chan error, 1)
 	go func() {
-		_ = p.WriteResponseChunk([]byte("hello "))
-		_ = p.WriteResponseChunk([]byte("world"))
-		p.CloseResponse()
+		buf := make([]byte, 4)
+		_, err := b.Read(buf)
+		doneRead <- err
 	}()
-	got, err := io.ReadAll(p.ResponseReader())
-	if err != nil {
-		t.Fatal(err)
+	p.MarkDone()
+	select {
+	case err := <-doneRead:
+		if err == nil {
+			t.Fatal("expected read error after MarkDone closed the conn")
+		}
+	case <-time.After(time.Second):
+		t.Fatal("read did not unblock after MarkDone")
 	}
-	if string(got) != "hello world" {
-		t.Fatalf("got %q", got)
+	// Done channel is closed.
+	select {
+	case <-p.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Done() did not close")
+	}
+}
+
+func TestPendingMarkDoneIsIdempotent(t *testing.T) {
+	closer := &countingCloser{}
+	p := newPending("r", "s", "c", nil, strings.NewReader(""), io.Discard, closer)
+	p.MarkDone()
+	p.MarkDone()
+	if closer.calls != 1 {
+		t.Fatalf("expected publicCloser.Close called once, got %d", closer.calls)
 	}
 }
 
 func TestPendingWaitReady(t *testing.T) {
-	p := newPending("r", "s", "c", nil, nil)
+	p := newPending("r", "s", "c", nil, strings.NewReader(""), io.Discard, nopCloser{})
 	done := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
@@ -105,10 +131,18 @@ func TestPendingWaitReady(t *testing.T) {
 }
 
 func TestPendingWaitReadyRespectsContext(t *testing.T) {
-	p := newPending("r", "s", "c", nil, nil)
+	p := newPending("r", "s", "c", nil, strings.NewReader(""), io.Discard, nopCloser{})
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
 	if err := p.WaitReady(ctx); err == nil {
 		t.Fatal("expected context error")
 	}
 }
+
+type nopCloser struct{}
+
+func (nopCloser) Close() error { return nil }
+
+type countingCloser struct{ calls int }
+
+func (c *countingCloser) Close() error { c.calls++; return nil }

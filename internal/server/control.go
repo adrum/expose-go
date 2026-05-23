@@ -282,9 +282,14 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 }
 
 // runProxyConnection handles a control connection whose first event is
-// registerProxy. It binds the connection to raw mode, writes the buffered
-// request bytes from the matching Pending, then streams response frames
-// back into the Pending's response pipe until the client closes the WS.
+// registerProxy. It binds the connection to raw mode, sends the request
+// headers frame to the client, signals the tunnel handler that the pipe is
+// live, and runs a bidirectional byte pipe between the public connection
+// (via Pending.PublicReader / PublicWriter) and the proxy WS frames.
+//
+// The pipe is opaque — no further HTTP parsing happens on the server side
+// — so a 101 Switching Protocols response followed by WebSocket frames
+// flows through identically to a vanilla GET (docs/protocol.md §8).
 func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions) error {
 	var req protocol.RegisterProxy
 	if err := protocol.DecodeAs(env, &req); err != nil {
@@ -297,66 +302,70 @@ func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.E
 	if pending == nil {
 		return fmt.Errorf("registerProxy: no pending request %q", req.RequestID)
 	}
+	// Whatever happens from here, free the tunnel handler and close the
+	// hijacked conn so it does not leak.
+	defer pending.MarkDone()
 	conn.BindRequest(req.RequestID)
 
 	if err := conn.SendBinary(ctx, pending.HeaderBytes); err != nil {
-		pending.FailResponse(err)
 		return fmt.Errorf("send request headers: %w", err)
-	}
-	if pending.Body != nil {
-		if err := streamBodyFrames(ctx, conn, pending.Body); err != nil {
-			pending.FailResponse(err)
-			return fmt.Errorf("stream request body: %w", err)
-		}
 	}
 	pending.MarkReady()
 
-	// Stream binary frames from the proxy WS to the response pipe until the
-	// connection closes (which signals end-of-response per docs/protocol.md §7.2).
-	for {
-		kind, data, err := conn.ReadFrame(ctx)
-		if err != nil {
-			if isExpectedCloseErr(err) {
-				pending.CloseResponse()
-				return nil
-			}
-			pending.FailResponse(err)
-			return fmt.Errorf("proxy read: %w", err)
-		}
-		if kind != protocol.FrameBinary {
-			// Tier-1 behavior: log and ignore stray text frames on a bound conn.
-			opts.logf("proxy: ignoring text frame on bound conn (request_id=%s)", req.RequestID)
-			continue
-		}
-		if err := pending.WriteResponseChunk(data); err != nil {
-			return fmt.Errorf("write response chunk: %w", err)
-		}
-	}
-}
+	// Bidirectional pipe. Two goroutines, each exiting on its own error
+	// (peer close, write failure, ctx cancel). The first to exit wins and
+	// the defer above tears down the other side via MarkDone → closes the
+	// hijacked conn → the still-running goroutine errors out and exits.
+	errs := make(chan error, 2)
 
-// streamBodyFrames copies body to conn as one or more binary frames. The
-// caller is responsible for the Content-Length contract on the wire so the
-// receiver knows when the body ends.
-func streamBodyFrames(ctx context.Context, conn *protocol.Conn, body io.Reader) error {
-	buf := make([]byte, 64*1024)
-	for {
-		n, err := body.Read(buf)
-		if n > 0 {
-			// Copy because conn.SendBinary may retain the slice through the
-			// underlying WebSocket library.
-			frame := make([]byte, n)
-			copy(frame, buf[:n])
-			if werr := conn.SendBinary(ctx, frame); werr != nil {
-				return werr
+	// public → proxy: forward raw bytes from the hijacked conn as binary
+	// frames. This carries the request body and, post-upgrade, WS frames.
+	go func() {
+		buf := make([]byte, 64*1024)
+		for {
+			n, err := pending.PublicReader.Read(buf)
+			if n > 0 {
+				frame := make([]byte, n)
+				copy(frame, buf[:n])
+				if werr := conn.SendBinary(ctx, frame); werr != nil {
+					errs <- werr
+					return
+				}
+			}
+			if err != nil {
+				errs <- err
+				return
 			}
 		}
-		if err == io.EOF {
-			return nil
+	}()
+
+	// proxy → public: write each binary frame straight to the hijacked
+	// conn. The bytes are wire-form HTTP responses initially and, after
+	// the upstream's 101, raw WS frames.
+	go func() {
+		for {
+			kind, data, err := conn.ReadFrame(ctx)
+			if err != nil {
+				errs <- err
+				return
+			}
+			if kind != protocol.FrameBinary {
+				opts.logf("proxy: ignoring text frame on bound conn (request_id=%s)", req.RequestID)
+				continue
+			}
+			if _, err := pending.PublicWriter.Write(data); err != nil {
+				errs <- err
+				return
+			}
 		}
-		if err != nil {
-			return err
-		}
-	}
+	}()
+
+	// Wait for the first side to finish. The defer (MarkDone) then closes
+	// the public conn, which unblocks the surviving goroutine; returning
+	// closes the proxy WS via ControlHandler's defer, which would also
+	// unblock it. Either tear-down path lands us in the same final state.
+	<-errs
+	return nil
 }
 
 // fail sends authenticationFailed with the given message and returns an

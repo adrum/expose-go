@@ -1,10 +1,8 @@
 package server
 
 import (
-	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -41,13 +39,13 @@ func (o *TunnelOptions) logf(format string, args ...any) {
 }
 
 // TunnelHandler returns the HTTP catch-all that forwards public requests
-// through to the appropriate client tunnel. It implements docs/protocol.md
-// §7 with these simplifications:
-//   - Request body is buffered (sent as one binary frame). Streaming uploads
-//     come later.
-//   - The response is parsed and copied via http.ReadResponse; chunked and
-//     length-delimited bodies stream naturally, but trailers and HTTP/2
-//     specifics are not yet handled.
+// through to the appropriate client tunnel.
+//
+// The handler hijacks the public connection (docs/protocol.md §8 mandates
+// raw byte transport so WebSocket upgrades and other 101 Switching Protocols
+// responses flow through opaquely). After hijack, the server-side proxy
+// goroutine pipes bytes in both directions between the public socket and
+// the proxy WS, with no further HTTP parsing.
 func TunnelHandler(opts TunnelOptions) http.Handler {
 	if opts.Registry == nil {
 		panic("server: TunnelHandler requires a non-nil Registry")
@@ -74,121 +72,104 @@ func TunnelHandler(opts TunnelOptions) http.Handler {
 			http.Error(w, "tunnel: id: "+err.Error(), http.StatusInternalServerError)
 			return
 		}
-
-		// Inject tunnel headers (docs/protocol.md §7.5) before serializing
-		// the request to wire form.
 		r.Header.Set("X-Expose-Request-ID", requestID)
 		r.Header.Set("X-Original-Host", r.Host)
 
-		header, body, err := serializeRequest(r)
+		header := serializeRequestHeaders(r)
+
+		hj, ok := w.(http.Hijacker)
+		if !ok {
+			http.Error(w, "tunnel: server does not support hijack", http.StatusInternalServerError)
+			return
+		}
+		netConn, bufrw, err := hj.Hijack()
 		if err != nil {
-			http.Error(w, "tunnel: serialize: "+err.Error(), http.StatusInternalServerError)
+			opts.logf("tunnel: hijack: %v", err)
 			return
 		}
+		// From here we own netConn. Every exit path must release it.
 
-		pending := newPending(requestID, subdomain, site.ClientID, header, body)
+		pending := newPending(requestID, subdomain, site.ClientID, header, bufrw.Reader, netConn, netConn)
 		if err := opts.Registry.AddPending(pending); err != nil {
-			http.Error(w, "tunnel: register pending: "+err.Error(), http.StatusInternalServerError)
+			writeRawHTTPError(netConn, http.StatusInternalServerError, "tunnel: "+err.Error())
+			_ = netConn.Close()
 			return
 		}
-		// On any exit path, ensure the pending is gone if it was never claimed.
-		defer opts.Registry.DropPending(requestID)
+		// AddPending is balanced either by TakePending (proxy attaches) or
+		// DropPending below (proxy never attaches).
+		dropOnce := func() {
+			opts.Registry.DropPending(requestID)
+		}
 
-		// Notify the client.
 		if err := site.Control.SendEvent(r.Context(), protocol.EventCreateProxy, protocol.CreateProxy{
 			Host:      site.Host,
 			Subdomain: subdomain,
 			RequestID: requestID,
 			ClientID:  site.ClientID,
 		}); err != nil {
-			http.Error(w, "tunnel: notify client: "+err.Error(), http.StatusBadGateway)
+			dropOnce()
+			writeRawHTTPError(netConn, http.StatusBadGateway, "tunnel: notify client: "+err.Error())
+			_ = netConn.Close()
 			return
 		}
 
-		// Wait for the proxy WS to attach, bounded by timeout and request ctx.
+		// Wait until the proxy WS attaches or we time out.
 		waitCtx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		if err := pending.WaitReady(waitCtx); err != nil {
 			opts.logf("tunnel: proxy never attached for request_id=%s: %v", requestID, err)
-			pending.FailResponse(err)
-			http.Error(w, "tunnel: client proxy did not attach in time", http.StatusGatewayTimeout)
+			dropOnce()
+			writeRawHTTPError(netConn, http.StatusGatewayTimeout, "tunnel: client proxy did not attach in time")
+			_ = netConn.Close()
 			return
 		}
 
-		// Stream the response back. http.ReadResponse parses the status line
-		// + headers from the pipe; resp.Body then lazy-reads remaining bytes
-		// as they arrive over the proxy WS.
-		resp, err := http.ReadResponse(bufio.NewReader(pending.ResponseReader()), r)
-		if err != nil {
-			opts.logf("tunnel: parse response for request_id=%s: %v", requestID, err)
-			http.Error(w, "tunnel: bad upstream response: "+err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer resp.Body.Close()
-
-		for k, vs := range resp.Header {
-			for _, v := range vs {
-				w.Header().Add(k, v)
-			}
-		}
-		w.WriteHeader(resp.StatusCode)
-		if _, err := io.Copy(w, resp.Body); err != nil && !errors.Is(err, io.EOF) {
-			opts.logf("tunnel: copy body for request_id=%s: %v", requestID, err)
-		}
+		// Proxy attached → it took ownership of the Pending and will close
+		// netConn via Pending.MarkDone when finished. We just block until
+		// it does so the HTTP server's serve goroutine does not race the
+		// in-flight pipe.
+		<-pending.Done()
 	})
 }
 
-// serializeRequest returns the wire-form headers of r (request line + header
-// block ending in CRLFCRLF) and a body reader to stream separately.
-//
-// When r has a known Content-Length, the body is r.Body directly — no
-// buffering — so multi-GB uploads pass through chunk-by-chunk.
-//
-// When the inbound request is chunked or otherwise has an unknown length
-// (r.ContentLength < 0), the body is buffered to a byte slice and we
-// re-emit it with an explicit Content-Length on the wire. Re-encoding
-// chunked transfer on the WebSocket would also work but is more complex;
-// buffering keeps the protocol path simple and chunked uploads are
-// relatively rare for the workloads this is built for. A future slice can
-// remove the fallback by adding chunked re-encoding here.
-func serializeRequest(r *http.Request) ([]byte, io.Reader, error) {
-	body := io.Reader(r.Body)
-	contentLength := r.ContentLength
-
-	if body == nil {
-		body = http.NoBody
-	}
-	if contentLength < 0 {
-		buf, err := io.ReadAll(body)
-		if err != nil {
-			return nil, nil, fmt.Errorf("buffer chunked request: %w", err)
-		}
-		body = bytes.NewReader(buf)
-		contentLength = int64(len(buf))
-	}
-
+// serializeRequestHeaders writes the request line + header block for r in
+// HTTP/1.1 wire form, ending in \r\n\r\n. The body is not included — it
+// flows separately as raw bytes through the bidirectional pipe (which also
+// carries any post-upgrade WebSocket frames).
+func serializeRequestHeaders(r *http.Request) []byte {
 	var hdr bytes.Buffer
 	fmt.Fprintf(&hdr, "%s %s HTTP/1.1\r\n", r.Method, r.URL.RequestURI())
 	fmt.Fprintf(&hdr, "Host: %s\r\n", r.Host)
 	for k, vs := range r.Header {
-		if strings.EqualFold(k, "Host") ||
-			strings.EqualFold(k, "Content-Length") ||
-			strings.EqualFold(k, "Transfer-Encoding") {
+		// Host is emitted above. Content-Length and Transfer-Encoding are
+		// passed through so the receiver knows how to delimit the body —
+		// the public caller's framing is what's on the wire.
+		if strings.EqualFold(k, "Host") {
 			continue
 		}
 		for _, v := range vs {
 			fmt.Fprintf(&hdr, "%s: %s\r\n", k, v)
 		}
 	}
-	// Always emit an explicit Content-Length so the receiver knows where
-	// the request body ends. For GETs / HEADs this is zero.
-	fmt.Fprintf(&hdr, "Content-Length: %d\r\n", contentLength)
-	hdr.WriteString("\r\n")
-
-	if contentLength == 0 {
-		return hdr.Bytes(), nil, nil
+	if r.ContentLength > 0 && r.Header.Get("Content-Length") == "" {
+		fmt.Fprintf(&hdr, "Content-Length: %d\r\n", r.ContentLength)
 	}
-	return hdr.Bytes(), body, nil
+	hdr.WriteString("\r\n")
+	return hdr.Bytes()
+}
+
+// writeRawHTTPError writes a minimal HTTP/1.1 response directly to a
+// hijacked connection. Used on tunnel-side failures where ResponseWriter
+// is no longer available.
+func writeRawHTTPError(w io.Writer, status int, body string) {
+	statusText := http.StatusText(status)
+	if statusText == "" {
+		statusText = "Error"
+	}
+	fmt.Fprintf(w,
+		"HTTP/1.1 %d %s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+		status, statusText, len(body), body,
+	)
 }
 
 // subdomainFromHost extracts the tunnel subdomain from the request's Host
@@ -212,12 +193,10 @@ func subdomainFromHost(host, base string) string {
 		if strings.HasSuffix(lh, "."+base) {
 			return host[:len(host)-len(base)-1]
 		}
-		// Configured base did not match — fall through to permissive mode.
 	}
 	if i := strings.IndexByte(host, '.'); i > 0 {
 		return host[:i]
 	}
-	// Allow plain "myapp" hosts (handy for tests and curl --resolve setups).
 	return host
 }
 

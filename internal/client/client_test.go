@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/coder/websocket"
+
 	"github.com/adrum/expose-go/internal/client"
 	"github.com/adrum/expose-go/internal/server"
 )
@@ -201,6 +203,80 @@ func TestEndToEndUpstreamRedirectForwarded(t *testing.T) {
 	}
 	if loc := resp.Header.Get("Location"); loc != "/elsewhere" {
 		t.Errorf("Location = %q", loc)
+	}
+}
+
+// TestEndToEndWebSocketUpgrade asserts that an Upgrade: websocket request
+// flows through the tunnel transparently — request, 101 Switching Protocols
+// response, and post-upgrade frames travel as opaque bytes on the proxy WS
+// (docs/protocol.md §8). The upstream is a coder/websocket echo server.
+func TestEndToEndWebSocketUpgrade(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{InsecureSkipVerify: true})
+		if err != nil {
+			t.Errorf("upstream accept: %v", err)
+			return
+		}
+		defer ws.Close(websocket.StatusInternalError, "upstream exiting")
+		mt, data, err := ws.Read(r.Context())
+		if err != nil {
+			return
+		}
+		_ = ws.Write(r.Context(), mt, append([]byte("echo:"), data...))
+		_ = ws.Close(websocket.StatusNormalClosure, "")
+	}))
+	t.Cleanup(upstream.Close)
+	upstreamHost := strings.TrimPrefix(upstream.URL, "http://")
+
+	reg := server.NewRegistry()
+	mux := http.NewServeMux()
+	mux.Handle("GET /expose/control", server.ControlHandler(server.ControlOptions{
+		Hostname: "example.com", Registry: reg,
+	}))
+	mux.Handle("/", server.TunnelHandler(server.TunnelOptions{
+		Registry: reg, Hostname: "example.com",
+	}))
+	tunnelSrv := httptest.NewServer(mux)
+	t.Cleanup(tunnelSrv.Close)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	sess, err := client.Connect(ctx, client.Options{
+		ServerURL: tunnelSrv.URL,
+		Upstream:  upstreamHost,
+		Subdomain: "ws-app",
+	})
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	defer sess.Close()
+	go sess.Run(ctx)
+
+	// Open a public WS through the tunnel. Host header points at the
+	// subdomain so the server's lookup hits.
+	dialURL := strings.Replace(tunnelSrv.URL, "http://", "ws://", 1) + "/ws"
+	c, _, err := websocket.Dial(ctx, dialURL, &websocket.DialOptions{
+		HTTPHeader: http.Header{"Host": []string{"ws-app.example.com"}},
+		Host:       "ws-app.example.com",
+	})
+	if err != nil {
+		t.Fatalf("public dial: %v", err)
+	}
+	defer c.Close(websocket.StatusNormalClosure, "")
+
+	if err := c.Write(ctx, websocket.MessageText, []byte("hello")); err != nil {
+		t.Fatalf("write: %v", err)
+	}
+	mt, got, err := c.Read(ctx)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	if mt != websocket.MessageText {
+		t.Fatalf("mt = %v", mt)
+	}
+	if string(got) != "echo:hello" {
+		t.Fatalf("body = %q", got)
 	}
 }
 
