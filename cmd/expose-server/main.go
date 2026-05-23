@@ -14,7 +14,9 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/adrum/expose-go/internal/admin"
@@ -192,9 +194,43 @@ func run() error {
 		tunnel.ServeHTTP(w, r)
 	}))
 
+	// Process-lifetime context wired to SIGINT/SIGTERM so the rate-limiter
+	// GC goroutines exit cleanly on shutdown and the HTTP server gets a
+	// chance to Drain its in-flight handlers.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
+	const gcInterval = 5 * time.Minute
+	if authLimiter != nil {
+		go authLimiter.RunGC(ctx, gcInterval)
+	}
+	if publicLimiter != nil {
+		go publicLimiter.RunGC(ctx, gcInterval)
+	}
+
+	srv := &http.Server{Addr: *addr, Handler: root}
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- srv.ListenAndServe()
+	}()
+
 	fmt.Printf("expose-server %s — listening on %s (admin host: %s, db: %s, validate-tokens: %v)\n",
 		Version, *addr, *hostname, *dbPath, *validate)
-	return http.ListenAndServe(*addr, root)
+
+	select {
+	case err := <-serveErr:
+		if errors.Is(err, http.ErrServerClosed) {
+			return nil
+		}
+		return err
+	case <-ctx.Done():
+		// Graceful shutdown: stop accepting new connections, wait up to
+		// 10s for in-flight handlers, then force-close anything still open.
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer shutdownCancel()
+		_ = srv.Shutdown(shutdownCtx)
+		return nil
+	}
 }
 
 // newSlogLogger constructs the server's structured logger. format is
