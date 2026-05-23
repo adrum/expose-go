@@ -188,7 +188,19 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 
 	resp, err := upstreamClient.Do(parsed.WithContext(ctx))
 	if err != nil {
-		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, "expose: upstream: "+err.Error())
+		// Record the synthetic 502 so the operator can see the failure
+		// in the inspector alongside successful traffic.
+		body := "expose: upstream: " + err.Error()
+		synthetic := []byte(fmt.Sprintf(
+			"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s",
+			len(body), body,
+		))
+		if s.opts.Recorder != nil {
+			respCap = newCappedSink(recordedBodyMax)
+			respCap.Write(synthetic)
+			s.recordExchange(ctx, parsed, started, requestHeaderBytes, reqCap, http.StatusBadGateway, respCap)
+		}
+		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, body)
 	}
 	defer resp.Body.Close()
 
