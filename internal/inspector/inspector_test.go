@@ -116,7 +116,7 @@ func TestStoreClear(t *testing.T) {
 }
 
 func TestHTTPListAndGet(t *testing.T) {
-	insp, err := inspector.Start(":memory:", 0, 50)
+	insp, err := inspector.Start(inspector.Options{DBPath:":memory:",Port:0,PortTries:50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -170,7 +170,7 @@ func TestHTTPListAndGet(t *testing.T) {
 }
 
 func TestHTTPGetUnknownIs404(t *testing.T) {
-	insp, err := inspector.Start(":memory:", 0, 50)
+	insp, err := inspector.Start(inspector.Options{DBPath:":memory:",Port:0,PortTries:50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestHTTPGetUnknownIs404(t *testing.T) {
 }
 
 func TestHTTPClear(t *testing.T) {
-	insp, err := inspector.Start(":memory:", 0, 50)
+	insp, err := inspector.Start(inspector.Options{DBPath:":memory:",Port:0,PortTries:50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,7 +219,7 @@ func TestHTTPClear(t *testing.T) {
 func TestStartAutoIncrementsPort(t *testing.T) {
 	// Bind a port, then try to Start the inspector on the same port; it
 	// should fall through to port+1.
-	first, err := inspector.Start(":memory:", 0, 50)
+	first, err := inspector.Start(inspector.Options{DBPath:":memory:",Port:0,PortTries:50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -230,7 +230,7 @@ func TestStartAutoIncrementsPort(t *testing.T) {
 		t.Fatalf("parse first addr: %v", err)
 	}
 
-	second, err := inspector.Start(":memory:", firstPort, 5)
+	second, err := inspector.Start(inspector.Options{DBPath:":memory:",Port:firstPort,PortTries:5})
 	if err != nil {
 		t.Fatalf("second Start: %v", err)
 	}
@@ -242,7 +242,7 @@ func TestStartAutoIncrementsPort(t *testing.T) {
 }
 
 func TestStartFailsWhenAllPortsBusy(t *testing.T) {
-	first, err := inspector.Start(":memory:", 0, 50)
+	first, err := inspector.Start(inspector.Options{DBPath:":memory:",Port:0,PortTries:50})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestStartFailsWhenAllPortsBusy(t *testing.T) {
 	_, _ = fmt.Sscanf(first.Addr(), "127.0.0.1:%d", &firstPort)
 
 	// portTries=1 means only attempt firstPort; it is busy.
-	if _, err := inspector.Start(":memory:", firstPort, 1); err == nil {
+	if _, err := inspector.Start(inspector.Options{DBPath:":memory:",Port:firstPort,PortTries:1}); err == nil {
 		t.Fatal("expected error when only attempt is taken")
 	} else if !errors.Is(err, err) {
 		t.Errorf("error = %v", err)

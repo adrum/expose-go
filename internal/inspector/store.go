@@ -170,6 +170,59 @@ func (s *Store) Clear(ctx context.Context) error {
 	return err
 }
 
+// Search filters entries by the request's criteria. Empty SearchRequest
+// returns the most recent entries (same as List).
+func (s *Store) Search(ctx context.Context, req SearchRequest) ([]ListEntry, error) {
+	limit := req.Limit
+	if limit <= 0 || limit > MaxEntries {
+		limit = MaxEntries
+	}
+
+	query := `SELECT id, request_id, subdomain, method, uri, host,
+	                 started_at_unix_ms, duration_ms, status_code, truncated
+	            FROM request_logs WHERE 1=1`
+	var args []any
+	if req.Method != "" {
+		query += ` AND method = ?`
+		args = append(args, req.Method)
+	}
+	if req.URIContains != "" {
+		query += ` AND uri LIKE ?`
+		args = append(args, "%"+req.URIContains+"%")
+	}
+	if req.StatusMin > 0 {
+		query += ` AND status_code >= ?`
+		args = append(args, req.StatusMin)
+	}
+	if req.StatusMax > 0 {
+		query += ` AND status_code <= ?`
+		args = append(args, req.StatusMax)
+	}
+	query += ` ORDER BY id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ListEntry
+	for rows.Next() {
+		var le ListEntry
+		var started, duration int64
+		var truncated int
+		if err := rows.Scan(&le.ID, &le.RequestID, &le.Subdomain, &le.Method, &le.URI, &le.Host,
+			&started, &duration, &le.StatusCode, &truncated); err != nil {
+			return nil, err
+		}
+		le.StartedAt = time.UnixMilli(started)
+		le.Duration = time.Duration(duration) * time.Millisecond
+		le.Truncated = truncated != 0
+		out = append(out, le)
+	}
+	return out, rows.Err()
+}
+
 // ListEntry is the row shape returned by List — same fields as Entry but
 // with the row id and without the body bytes.
 type ListEntry struct {

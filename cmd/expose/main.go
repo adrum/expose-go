@@ -165,7 +165,18 @@ func runShare(args []string) error {
 	var recorder client.Recorder
 	if !*noInspector {
 		dbPath := filepath.Join(os.TempDir(), fmt.Sprintf("expose-inspector-%d.db", os.Getpid()))
-		insp, err := inspector.Start(dbPath, *inspectorPort, 50)
+		// Replay sends raw request bytes straight to the upstream — no WS
+		// tunnel involvement. Same target the client itself dials.
+		dialer := func(dctx context.Context) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(dctx, "tcp", upstream)
+		}
+		insp, err := inspector.Start(inspector.Options{
+			DBPath:         dbPath,
+			Port:           *inspectorPort,
+			PortTries:      50,
+			UpstreamDialer: dialer,
+		})
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "expose: warning: inspector disabled: %v\n", err)
 		} else {
