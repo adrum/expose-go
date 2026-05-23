@@ -66,6 +66,14 @@ type ControlOptions struct {
 	// (docs/protocol.md §6.4 / §4.4).
 	MaximumConnectionLength time.Duration
 
+	// AllowTCPPortSharing enables the type=tcp authenticate path. When
+	// false, TCP clients receive authenticationFailed: tcp_port_sharing_disabled.
+	AllowTCPPortSharing bool
+
+	// TCPPortRange is the inclusive [min, max] from which TCP shared ports
+	// are allocated. When the range is zero, [50000, 60000] is used.
+	TCPPortRange [2]int
+
 	// Logger receives diagnostic messages. nil disables logging.
 	Logger *log.Logger
 }
@@ -132,10 +140,8 @@ func HandleControl(ctx context.Context, conn *protocol.Conn, auth AuthRequest, o
 	switch env.Event {
 	case protocol.EventAuthenticate:
 		return runAuthenticatedSession(ctx, conn, env, auth, opts)
-	case protocol.EventRegisterProxy:
+	case protocol.EventRegisterProxy, protocol.EventRegisterTCPProxy:
 		return runProxyConnection(ctx, conn, env, opts)
-	case protocol.EventRegisterTCPProxy:
-		return fail(ctx, conn, "TCP port sharing is not yet implemented by this server")
 	default:
 		return fail(ctx, conn, fmt.Sprintf("unexpected first event %q", env.Event))
 	}
@@ -176,10 +182,13 @@ func runAuthenticatedSession(ctx context.Context, conn *protocol.Conn, env proto
 	case protocol.TunnelHTTP:
 		return runHTTPSession(ctx, conn, env, opts, user, clientID)
 	case protocol.TunnelTCP:
+		if !opts.AllowTCPPortSharing {
+			return fail(ctx, conn, "tcp_port_sharing_disabled")
+		}
 		if !user.CanShareTCPPorts {
 			return fail(ctx, conn, "tcp_port_sharing_unauthorized")
 		}
-		return fail(ctx, conn, "TCP port sharing is not yet implemented by this server")
+		return runTCPSession(ctx, conn, env, opts, user, clientID)
 	default:
 		return fail(ctx, conn, fmt.Sprintf("unsupported tunnel type %q", probe.Type))
 	}
@@ -328,24 +337,46 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 // — so a 101 Switching Protocols response followed by WebSocket frames
 // flows through identically to a vanilla GET (docs/protocol.md §8).
 func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.Envelope, opts ControlOptions) error {
-	var req protocol.RegisterProxy
-	if err := protocol.DecodeAs(env, &req); err != nil {
-		return fmt.Errorf("decode registerProxy: %w", err)
+	var requestID string
+	switch env.Event {
+	case protocol.EventRegisterProxy:
+		var req protocol.RegisterProxy
+		if err := protocol.DecodeAs(env, &req); err != nil {
+			return fmt.Errorf("decode registerProxy: %w", err)
+		}
+		requestID = req.RequestID
+		if requestID == "" {
+			return fail(ctx, conn, "registerProxy missing request_id")
+		}
+		conn.BindRequest(requestID)
+	case protocol.EventRegisterTCPProxy:
+		var req protocol.RegisterTCPProxy
+		if err := protocol.DecodeAs(env, &req); err != nil {
+			return fmt.Errorf("decode registerTcpProxy: %w", err)
+		}
+		requestID = req.TCPRequestID
+		if requestID == "" {
+			return fail(ctx, conn, "registerTcpProxy missing tcp_request_id")
+		}
+		conn.BindTCPRequest(requestID)
+	default:
+		return fmt.Errorf("runProxyConnection called for unexpected event %q", env.Event)
 	}
-	if req.RequestID == "" {
-		return fail(ctx, conn, "registerProxy missing request_id")
-	}
-	pending := opts.Registry.TakePending(req.RequestID)
+
+	pending := opts.Registry.TakePending(requestID)
 	if pending == nil {
-		return fmt.Errorf("registerProxy: no pending request %q", req.RequestID)
+		return fmt.Errorf("registerProxy: no pending request %q", requestID)
 	}
 	// Whatever happens from here, free the tunnel handler and close the
 	// hijacked conn so it does not leak.
 	defer pending.MarkDone()
-	conn.BindRequest(req.RequestID)
 
-	if err := conn.SendBinary(ctx, pending.HeaderBytes); err != nil {
-		return fmt.Errorf("send request headers: %w", err)
+	// HTTP tunnels send a request-headers frame first; TCP tunnels skip
+	// straight to the byte pipe since there are no headers to forward.
+	if len(pending.HeaderBytes) > 0 {
+		if err := conn.SendBinary(ctx, pending.HeaderBytes); err != nil {
+			return fmt.Errorf("send request headers: %w", err)
+		}
 	}
 	pending.MarkReady()
 
@@ -387,7 +418,7 @@ func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.E
 				return
 			}
 			if kind != protocol.FrameBinary {
-				opts.logf("proxy: ignoring text frame on bound conn (request_id=%s)", req.RequestID)
+				opts.logf("proxy: ignoring text frame on bound conn (request_id=%s)", requestID)
 				continue
 			}
 			if _, err := pending.PublicWriter.Write(data); err != nil {
