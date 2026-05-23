@@ -49,8 +49,11 @@ func runTCPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelo
 	if err := conn.SendEvent(ctx, protocol.EventAuthenticated, reply); err != nil {
 		return fmt.Errorf("send authenticated: %w", err)
 	}
-	opts.logf("control: tcp session up shared_port=%d local_port=%d user_id=%d client_id=%s",
-		sharedPort, req.Port, user.ID, clientID)
+	opts.log().Info("control: tcp session up",
+		"shared_port", sharedPort,
+		"local_port", req.Port,
+		"user_id", user.ID,
+		"client_id", clientID)
 
 	loopCtx, cancelLoop := context.WithCancel(ctx)
 	defer cancelLoop()
@@ -87,7 +90,7 @@ func runTCPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envelo
 			}
 			return fmt.Errorf("tcp steady-state read: %w", err)
 		}
-		opts.logf("control: ignoring unexpected steady-state event %q (tcp session)", evt.Event)
+		opts.log().Debug("control: ignoring unexpected steady-state event (tcp session)", "event", evt.Event)
 	}
 }
 
@@ -110,7 +113,7 @@ func acceptTCPLoop(ctx context.Context, listener net.Listener, control *protocol
 			if ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
 				return
 			}
-			opts.logf("tcp: accept on listener: %v", err)
+			opts.log().Error("tcp: accept on listener", "err", err)
 			continue
 		}
 		go handleTCPConnection(ctx, control, opts, localPort, clientID, publicConn)
@@ -122,7 +125,7 @@ func handleTCPConnection(ctx context.Context, control *protocol.Conn, opts Contr
 
 	tcpRequestID, err := newRequestID()
 	if err != nil {
-		opts.logf("tcp: id: %v", err)
+		opts.log().Error("tcp: id generation", "err", err)
 		return
 	}
 
@@ -130,7 +133,7 @@ func handleTCPConnection(ctx context.Context, control *protocol.Conn, opts Contr
 	// just no header frame. runProxyConnection handles the nil-header case.
 	pending := newPending(tcpRequestID, "", clientID, nil, publicConn, publicConn, publicConn)
 	if err := opts.Registry.AddPending(pending); err != nil {
-		opts.logf("tcp: register pending: %v", err)
+		opts.log().Error("tcp: register pending", "err", err)
 		return
 	}
 	defer opts.Registry.DropPending(tcpRequestID)
@@ -140,7 +143,7 @@ func handleTCPConnection(ctx context.Context, control *protocol.Conn, opts Contr
 		TCPRequestID: tcpRequestID,
 		ClientID:     clientID,
 	}); err != nil {
-		opts.logf("tcp: send createTcpProxy: %v", err)
+		opts.log().Error("tcp: send createTcpProxy", "err", err)
 		return
 	}
 
@@ -149,7 +152,7 @@ func handleTCPConnection(ctx context.Context, control *protocol.Conn, opts Contr
 	waitCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	if err := pending.WaitReady(waitCtx); err != nil {
-		opts.logf("tcp: proxy never attached for tcp_request_id=%s: %v", tcpRequestID, err)
+		opts.log().Warn("tcp: proxy never attached", "tcp_request_id", tcpRequestID, "err", err)
 		return
 	}
 	<-pending.Done()

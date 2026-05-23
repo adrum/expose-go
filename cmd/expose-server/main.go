@@ -11,7 +11,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
-	"log"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -47,6 +47,8 @@ func run() error {
 		allowTCP    = flag.Bool("allow-tcp", false, "allow type=tcp tunnels (clients still need can_share_tcp_ports)")
 		tcpPortMin  = flag.Int("tcp-port-min", 50000, "low end (inclusive) of the TCP port range used to allocate shared_port")
 		tcpPortMax  = flag.Int("tcp-port-max", 60000, "high end (inclusive) of the TCP port range used to allocate shared_port")
+		logFormat   = flag.String("log-format", "text", "log output format: text or json")
+		logLevel    = flag.String("log-level", "info", "minimum log level: debug, info, warn, error")
 		adminUser     = flag.String("admin-user", "", "if set with -admin-pass, require HTTP Basic auth on the admin dashboard")
 		adminPass     = flag.String("admin-pass", "", "see -admin-user")
 		oidcIssuer    = flag.String("oidc-issuer", "", "if set, protect the admin with OIDC against this provider's issuer URL")
@@ -81,7 +83,10 @@ func run() error {
 	}
 
 	registry := server.NewRegistry()
-	logger := log.New(os.Stderr, "[expose-server] ", log.LstdFlags)
+	logger, err := newSlogLogger(*logFormat, *logLevel)
+	if err != nil {
+		return err
+	}
 
 	var reserved []string
 	for _, s := range strings.Split(*reservedRaw, ",") {
@@ -164,6 +169,36 @@ func run() error {
 	fmt.Printf("expose-server %s — listening on %s (admin host: %s, db: %s, validate-tokens: %v)\n",
 		Version, *addr, *hostname, *dbPath, *validate)
 	return http.ListenAndServe(*addr, root)
+}
+
+// newSlogLogger constructs the server's structured logger. format is
+// "text" (human-readable) or "json" (one JSON object per line, friendly
+// for log shippers like Loki/Datadog). level is debug/info/warn/error.
+func newSlogLogger(format, level string) (*slog.Logger, error) {
+	var lvl slog.Level
+	switch strings.ToLower(level) {
+	case "debug":
+		lvl = slog.LevelDebug
+	case "info", "":
+		lvl = slog.LevelInfo
+	case "warn", "warning":
+		lvl = slog.LevelWarn
+	case "error":
+		lvl = slog.LevelError
+	default:
+		return nil, fmt.Errorf("unknown -log-level %q (want debug|info|warn|error)", level)
+	}
+	opts := &slog.HandlerOptions{Level: lvl}
+	var h slog.Handler
+	switch strings.ToLower(format) {
+	case "json":
+		h = slog.NewJSONHandler(os.Stderr, opts)
+	case "text", "":
+		h = slog.NewTextHandler(os.Stderr, opts)
+	default:
+		return nil, fmt.Errorf("unknown -log-format %q (want text|json)", format)
+	}
+	return slog.New(h), nil
 }
 
 func stripPort(host string) string {

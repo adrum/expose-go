@@ -14,7 +14,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"slices"
 	"strings"
@@ -74,8 +74,8 @@ type ControlOptions struct {
 	// are allocated. When the range is zero, [50000, 60000] is used.
 	TCPPortRange [2]int
 
-	// Logger receives diagnostic messages. nil disables logging.
-	Logger *log.Logger
+	// Logger receives structured diagnostic messages. nil disables logging.
+	Logger *slog.Logger
 }
 
 // AuthRequest carries per-connection information from the HTTP upgrade that
@@ -86,12 +86,17 @@ type AuthRequest struct {
 	ClientVersion string
 }
 
-func (o *ControlOptions) logf(format string, args ...any) {
+// log returns o.Logger or a discard logger so call sites never need a
+// nil check. The discard logger is preallocated so the hot path does
+// not construct a fresh handler per call.
+func (o *ControlOptions) log() *slog.Logger {
 	if o.Logger == nil {
-		return
+		return discardLogger
 	}
-	o.Logger.Printf(format, args...)
+	return o.Logger
 }
+
+var discardLogger = slog.New(slog.DiscardHandler)
 
 // ControlHandler returns an http.Handler that serves GET /expose/control.
 // Requests without the X-Expose-Control: enabled header return 404 so the
@@ -113,7 +118,7 @@ func ControlHandler(opts ControlOptions) http.Handler {
 			OriginPatterns: opts.AllowedOrigins,
 		})
 		if err != nil {
-			opts.logf("control: websocket accept: %v", err)
+			opts.log().Error("control: websocket accept failed", "err", err)
 			return
 		}
 		defer ws.Close(websocket.StatusInternalError, "handler exiting")
@@ -124,7 +129,7 @@ func ControlHandler(opts ControlOptions) http.Handler {
 		}
 		conn := protocol.NewConn(wstransport.Wrap(ws))
 		if err := HandleControl(r.Context(), conn, auth, opts); err != nil {
-			opts.logf("control: %v", err)
+			opts.log().Warn("control: session ended", "err", err)
 		}
 	})
 }
@@ -281,7 +286,10 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 	if err := conn.SendEvent(ctx, protocol.EventAuthenticated, reply); err != nil {
 		return fmt.Errorf("send authenticated: %w", err)
 	}
-	opts.logf("control: session up subdomain=%q user_id=%d client_id=%s", subdomain, user.ID, clientID)
+	opts.log().Info("control: session up",
+		"subdomain", subdomain,
+		"user_id", user.ID,
+		"client_id", clientID)
 
 	// Maximum connection length (docs/protocol.md §6.4): announce the
 	// limit and arm a timer that emits closeWithoutReconnect then cancels
@@ -323,7 +331,7 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 			}
 			return fmt.Errorf("steady-state read: %w", err)
 		}
-		opts.logf("control: ignoring unexpected steady-state event %q", evt.Event)
+		opts.log().Debug("control: ignoring unexpected steady-state event", "event", evt.Event)
 	}
 }
 
@@ -418,7 +426,7 @@ func runProxyConnection(ctx context.Context, conn *protocol.Conn, env protocol.E
 				return
 			}
 			if kind != protocol.FrameBinary {
-				opts.logf("proxy: ignoring text frame on bound conn (request_id=%s)", requestID)
+				opts.log().Debug("proxy: ignoring text frame on bound conn", "request_id", requestID)
 				continue
 			}
 			if _, err := pending.PublicWriter.Write(data); err != nil {

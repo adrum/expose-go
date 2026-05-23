@@ -5,7 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"log"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -27,15 +27,15 @@ type TunnelOptions struct {
 	// proxy WS to attach after createProxy is sent. Zero defaults to 30s.
 	ProxyReadyTimeout time.Duration
 
-	// Logger receives diagnostic messages.
-	Logger *log.Logger
+	// Logger receives structured diagnostic messages. nil disables logging.
+	Logger *slog.Logger
 }
 
-func (o *TunnelOptions) logf(format string, args ...any) {
+func (o *TunnelOptions) log() *slog.Logger {
 	if o.Logger == nil {
-		return
+		return discardLogger
 	}
-	o.Logger.Printf(format, args...)
+	return o.Logger
 }
 
 // TunnelHandler returns the HTTP catch-all that forwards public requests
@@ -84,7 +84,7 @@ func TunnelHandler(opts TunnelOptions) http.Handler {
 		}
 		netConn, bufrw, err := hj.Hijack()
 		if err != nil {
-			opts.logf("tunnel: hijack: %v", err)
+			opts.log().Error("tunnel: hijack failed", "err", err)
 			return
 		}
 		// From here we own netConn. Every exit path must release it.
@@ -117,7 +117,7 @@ func TunnelHandler(opts TunnelOptions) http.Handler {
 		waitCtx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		if err := pending.WaitReady(waitCtx); err != nil {
-			opts.logf("tunnel: proxy never attached for request_id=%s: %v", requestID, err)
+			opts.log().Warn("tunnel: proxy never attached", "request_id", requestID, "err", err)
 			dropOnce()
 			writeRawHTTPError(netConn, http.StatusGatewayTimeout, "tunnel: client proxy did not attach in time")
 			_ = netConn.Close()
