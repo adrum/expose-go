@@ -140,6 +140,25 @@ func TestStateRoundTrip(t *testing.T) {
 	}
 }
 
+func TestIsSecureRequestHonorsXForwardedProto(t *testing.T) {
+	plain, _ := http.NewRequest("GET", "http://example.com/", nil)
+	if isSecureRequest(plain) {
+		t.Error("plain HTTP should not be considered secure")
+	}
+
+	forwarded, _ := http.NewRequest("GET", "http://example.com/", nil)
+	forwarded.Header.Set("X-Forwarded-Proto", "https")
+	if !isSecureRequest(forwarded) {
+		t.Error("X-Forwarded-Proto: https should mark request as secure")
+	}
+
+	forwardedHTTP, _ := http.NewRequest("GET", "http://example.com/", nil)
+	forwardedHTTP.Header.Set("X-Forwarded-Proto", "http")
+	if isSecureRequest(forwardedHTTP) {
+		t.Error("X-Forwarded-Proto: http should not mark request as secure")
+	}
+}
+
 func TestOIDCNewRejectsMissingFields(t *testing.T) {
 	cases := []OIDCOptions{
 		{},

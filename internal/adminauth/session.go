@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -84,7 +85,7 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, name, value string
 		Expires:  time.Now().Add(ttl),
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		Secure:   isSecureRequest(r),
 	})
 }
 
@@ -97,8 +98,20 @@ func clearCookie(w http.ResponseWriter, r *http.Request, name string) {
 		MaxAge:   -1,
 		HttpOnly: true,
 		SameSite: http.SameSiteLaxMode,
-		Secure:   r.TLS != nil,
+		Secure:   isSecureRequest(r),
 	})
+}
+
+// isSecureRequest reports whether the request was served over TLS — either
+// directly (r.TLS) or via a reverse proxy that set X-Forwarded-Proto. The
+// proxy-aware case is essential when expose-server sits behind nginx,
+// Caddy, Cloudflare, etc., where r.TLS is always nil but the user-facing
+// connection is HTTPS.
+func isSecureRequest(r *http.Request) bool {
+	if r.TLS != nil {
+		return true
+	}
+	return strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
 }
 
 // safeReturnTo bounds redirect targets to relative paths so an open
