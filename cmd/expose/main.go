@@ -22,10 +22,33 @@ import (
 	"strings"
 	"syscall"
 
+	"path/filepath"
+
 	"github.com/adrum/expose-go/internal/client"
 	"github.com/adrum/expose-go/internal/config"
+	"github.com/adrum/expose-go/internal/inspector"
 	"github.com/adrum/expose-go/internal/protocol"
 )
+
+// inspectorRecorder adapts an *inspector.Inspector to client.Recorder so
+// the client package does not have to import the inspector at compile time.
+type inspectorRecorder struct{ ins *inspector.Inspector }
+
+func (r inspectorRecorder) Record(ctx context.Context, e client.RecordedExchange) error {
+	return r.ins.Record(ctx, inspector.Entry{
+		RequestID:  e.RequestID,
+		Subdomain:  e.Subdomain,
+		Method:     e.Method,
+		URI:        e.URI,
+		Host:       e.Host,
+		StartedAt:  e.StartedAt,
+		Duration:   e.Duration,
+		Request:    e.Request,
+		StatusCode: e.StatusCode,
+		Response:   e.Response,
+		Truncated:  e.Truncated,
+	})
+}
 
 // Version is injected at build time via -ldflags "-X main.Version=...".
 var Version = "dev"
@@ -97,8 +120,10 @@ func runShare(args []string) error {
 		token      = fs.String("token", "", "auth token (defaults to config)")
 		subdomain  = fs.String("subdomain", "", "requested subdomain")
 		serverHost = fs.String("server-host", "", "custom server_host (Pro whitelabel)")
-		quiet       = fs.Bool("quiet", false, "suppress informational log output")
-		preventCORS = fs.Bool("prevent-cors", false, "inject Access-Control-Allow-Origin: * on upstream responses")
+		quiet         = fs.Bool("quiet", false, "suppress informational log output")
+		preventCORS   = fs.Bool("prevent-cors", false, "inject Access-Control-Allow-Origin: * on upstream responses")
+		noInspector   = fs.Bool("no-inspector", false, "disable the local inspector at 127.0.0.1:<inspector-port>")
+		inspectorPort = fs.Int("inspector-port", 4040, "preferred port for the local inspector (auto-increments if busy)")
 	)
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: expose share [flags] <local-host>\n\nflags:\n")
@@ -137,6 +162,21 @@ func runShare(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
+	var recorder client.Recorder
+	if !*noInspector {
+		dbPath := filepath.Join(os.TempDir(), fmt.Sprintf("expose-inspector-%d.db", os.Getpid()))
+		insp, err := inspector.Start(dbPath, *inspectorPort, 50)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "expose: warning: inspector disabled: %v\n", err)
+		} else {
+			defer insp.Close()
+			if !*quiet {
+				fmt.Printf("expose-inspector at http://%s\n", insp.Addr())
+			}
+			recorder = inspectorRecorder{insp}
+		}
+	}
+
 	announce := func(info protocol.Authenticated) {
 		if *quiet {
 			return
@@ -160,6 +200,7 @@ func runShare(args []string) error {
 		ServerHost:   *serverHost,
 		PublicScheme: publicSchemeFor(serverURL),
 		PreventCORS:  *preventCORS,
+		Recorder:     recorder,
 		Logger:       logger,
 	}, client.RetryOptions{}, announce)
 	if err != nil {
