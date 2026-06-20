@@ -40,7 +40,7 @@ func run() error {
 	var (
 		addr        = flag.String("addr", ":8080", "address to listen on")
 		hostname    = flag.String("hostname", "localhost", "public hostname for tunnels (admin lives on this host; tunnels on subdomains)")
-		dbPath      = flag.String("db", "expose-server.db", "SQLite database file; use \":memory:\" for ephemeral storage")
+		dbPath      = flag.String("db", "expose-server.db", "SQLite database file (use \":memory:\" for ephemeral storage), or a MySQL DSN prefixed with \"mysql://\" e.g. \"mysql://user:pass@tcp(host:3306)/expose\"")
 		validate    = flag.Bool("validate-tokens", false, "require a known authToken on the dial query (otherwise accept all connections as anonymous)")
 		seedToken   = flag.String("seed-token", "", "if set, ensure a user with this token exists with all flags enabled (idempotent across restarts)")
 		seedName    = flag.String("seed-name", "seed", "display name for the seeded user")
@@ -108,7 +108,7 @@ func run() error {
 		{Label: "Hostname", Value: *hostname},
 		{Label: "Validate auth tokens", Value: fmt.Sprintf("%v", *validate)},
 		{Label: "Reserved subdomains", Value: strings.Join(reserved, ", ")},
-		{Label: "Database", Value: *dbPath},
+		{Label: "Database", Value: sqlstore.RedactDSN(*dbPath)},
 	}
 	adminMux := http.NewServeMux()
 	admin.Mount(adminMux, newAdminDataSource(registry, store, *hostname, settings))
@@ -215,7 +215,7 @@ func run() error {
 	}()
 
 	fmt.Printf("expose-server %s — listening on %s (admin host: %s, db: %s, validate-tokens: %v)\n",
-		Version, *addr, *hostname, *dbPath, *validate)
+		Version, *addr, *hostname, sqlstore.RedactDSN(*dbPath), *validate)
 
 	select {
 	case err := <-serveErr:
