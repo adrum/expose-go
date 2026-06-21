@@ -41,6 +41,12 @@ type Options struct {
 	// Required.
 	Upstream string
 
+	// UpstreamHTTPS forwards to the upstream over TLS (https:// + a TLS
+	// dial for WebSocket upgrades) instead of plain HTTP. Certificate
+	// verification is skipped — the upstream is a local dev server with a
+	// self-signed cert (e.g. a Vite dev server on https://<site>:5173).
+	UpstreamHTTPS bool
+
 	// TunnelType is "http" (default) or "tcp". TCP tunnels expose a raw
 	// byte stream on a server-allocated port rather than an HTTP subdomain.
 	TunnelType string

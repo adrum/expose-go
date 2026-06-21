@@ -441,7 +441,7 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 				}
 				continue
 			}
-			up, err := viteUpstream(cur)
+			up, https, err := viteUpstream(cur)
 			if err != nil {
 				continue
 			}
@@ -449,9 +449,10 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 			cancel = vcancel
 			vopts := base
 			vopts.Upstream = up
-			vopts.Subdomain = ""      // a separate random subdomain for the dev server
-			vopts.PreventCORS = true  // its assets load cross-origin from the app tunnel
-			vopts.RewriteBody = false // the dev server serves raw assets; nothing to rewrite
+			vopts.UpstreamHTTPS = https // Vite (Herd/Valet) serves the dev server over TLS
+			vopts.Subdomain = ""        // a separate random subdomain for the dev server
+			vopts.PreventCORS = true    // its assets load cross-origin from the app tunnel
+			vopts.RewriteBody = false   // the dev server serves raw assets; nothing to rewrite
 			vopts.ViteRewrite = nil
 			hot := cur
 			go func() {
@@ -482,21 +483,24 @@ func readHotFile(path string) string {
 	return strings.TrimSpace(string(b))
 }
 
-func viteUpstream(hot string) (string, error) {
+func viteUpstream(hot string) (upstream string, https bool, err error) {
 	u, err := url.Parse(hot)
 	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("bad vite hot url %q", hot)
+		return "", false, fmt.Errorf("bad vite hot url %q", hot)
 	}
+	https = u.Scheme == "https"
 	host, port := u.Hostname(), u.Port()
 	if port == "" {
-		if u.Scheme == "https" {
+		if https {
 			port = "443"
 		} else {
 			port = "80"
 		}
 	}
-	if host == "::1" || host == "localhost" || host == "" {
-		host = "127.0.0.1"
-	}
-	return net.JoinHostPort(host, port), nil
+	// Keep the host verbatim — converting ::1/localhost to 127.0.0.1 breaks
+	// IPv6-only dev servers (Vite commonly binds [::1]:5173). The .test host
+	// resolves to both ::1 and 127.0.0.1, so the dialer reaches whichever the
+	// dev server bound; keeping it also makes the upstream Host header match
+	// the dev server's configured host for Vite's allowed-hosts check.
+	return net.JoinHostPort(host, port), https, nil
 }

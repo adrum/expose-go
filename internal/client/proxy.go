@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -27,6 +28,12 @@ import (
 var upstreamClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
+	},
+	// Only https:// upstreams (UpstreamHTTPS — local dev servers with a
+	// self-signed cert, e.g. Vite) exercise TLS here; http:// forwards
+	// ignore TLSClientConfig entirely, so skip-verify is safe globally.
+	Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
 	},
 }
 
@@ -85,8 +92,21 @@ func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) erro
 // directions are pure byte pipes — the 101 response and subsequent WS
 // frames travel through the proxy WS as opaque bytes.
 func (s *Session) handleUpgrade(ctx context.Context, proxy *protocol.Conn, headerBytes []byte) error {
-	dialer := net.Dialer{}
-	upstream, err := dialer.DialContext(ctx, "tcp", s.opts.Upstream)
+	var upstream net.Conn
+	var err error
+	if s.opts.UpstreamHTTPS {
+		// Vite serves HMR over wss:// from a TLS dev server — dial TLS,
+		// skipping verification of its self-signed cert. SNI uses the
+		// upstream host so the dev server selects the right cert.
+		td := &tls.Dialer{Config: &tls.Config{
+			InsecureSkipVerify: true,
+			ServerName:         hostOnly(s.opts.Upstream),
+		}}
+		upstream, err = td.DialContext(ctx, "tcp", s.opts.Upstream)
+	} else {
+		dialer := net.Dialer{}
+		upstream, err = dialer.DialContext(ctx, "tcp", s.opts.Upstream)
+	}
 	if err != nil {
 		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, "expose: dial upstream: "+err.Error())
 	}
@@ -186,6 +206,9 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 
 	parsed.RequestURI = ""
 	parsed.URL.Scheme = "http"
+	if s.opts.UpstreamHTTPS {
+		parsed.URL.Scheme = "https"
+	}
 	parsed.URL.Host = s.opts.Upstream
 
 	// Standard reverse-proxy forwarded headers: the request reached the public
