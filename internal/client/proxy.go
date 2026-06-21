@@ -515,13 +515,30 @@ func isRewritableContentType(ct string) bool {
 	return false
 }
 
-// rewriteBody swaps absolute upstream-host URLs for the public tunnel host
-// (so a built app's APP_URL asset links resolve over the tunnel), then applies
-// any explicit from=to Rewrites pairs (e.g. a Vite dev-server URL → its own
-// public tunnel URL).
+// rewriteBody rewrites absolute URLs in a text body so they resolve over the
+// tunnel. Explicit Rewrites and the live Vite mapping run FIRST because they
+// are full absolute URLs that include a port (e.g. a Vite dev server on the
+// app's own host: https://<site>.test:5173). The host-swap below would
+// otherwise rewrite just the host of those URLs and keep the :5173, producing
+// https://<public>:5173 — a dead URL on the main tunnel. By replacing the full
+// Vite URL first, the host-swap only touches the app's remaining (port-less)
+// absolute URLs.
 func (s *Session) rewriteBody(body []byte) []byte {
 	text := string(body)
 
+	for _, r := range s.opts.Rewrites {
+		if i := strings.IndexByte(r, '='); i > 0 {
+			text = strings.ReplaceAll(text, r[:i], r[i+1:])
+		}
+	}
+	// Live Vite dev-server mapping (started/stopped while the tunnel stays up).
+	if s.opts.ViteRewrite != nil {
+		if from, to := s.opts.ViteRewrite.Get(); from != "" && to != "" {
+			text = strings.ReplaceAll(text, from, to)
+		}
+	}
+
+	// Swap the upstream host in any remaining absolute app URLs.
 	localHost := hostOnly(s.opts.Upstream)
 	pub := s.publicHost()
 	if localHost != "" && pub != "" && !strings.EqualFold(localHost, pub) {
@@ -540,18 +557,6 @@ func (s *Session) rewriteBody(body []byte) []byte {
 			}
 			return scheme + "://" + pub + delim
 		})
-	}
-
-	for _, r := range s.opts.Rewrites {
-		if i := strings.IndexByte(r, '='); i > 0 {
-			text = strings.ReplaceAll(text, r[:i], r[i+1:])
-		}
-	}
-	// Live Vite dev-server mapping (started/stopped while the tunnel stays up).
-	if s.opts.ViteRewrite != nil {
-		if from, to := s.opts.ViteRewrite.Get(); from != "" && to != "" {
-			text = strings.ReplaceAll(text, from, to)
-		}
 	}
 	return []byte(text)
 }
