@@ -449,10 +449,11 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 			cancel = vcancel
 			vopts := base
 			vopts.Upstream = up
-			vopts.UpstreamHTTPS = https // Vite (Herd/Valet) serves the dev server over TLS
-			vopts.Subdomain = ""        // a separate random subdomain for the dev server
-			vopts.PreventCORS = true    // its assets load cross-origin from the app tunnel
-			vopts.RewriteBody = false   // the dev server serves raw assets; nothing to rewrite
+			vopts.UpstreamHTTPS = https  // Vite (Herd/Valet) serves the dev server over TLS
+			vopts.Subdomain = ""         // a separate random subdomain for the dev server
+			vopts.PreventCORS = true     // its assets load cross-origin from the app tunnel
+			vopts.RewriteBody = true     // rewrite the HMR host Vite baked into @vite/client
+			vopts.ViteHostRewrite = true // ...replacing <site>.test[:5173] → this tunnel's host
 			vopts.ViteRewrite = nil
 			hot := cur
 			go func() {

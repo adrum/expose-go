@@ -561,6 +561,26 @@ func (s *Session) rewriteBody(body []byte) []byte {
 		}
 	}
 
+	// Vite dev-server tunnel: rewrite the upstream's host wherever it appears
+	// (not just in absolute URLs) so the HMR WebSocket target Vite baked into
+	// @vite/client points at the tunnel. detectTls encodes the host two ways —
+	// a contiguous directSocketHost ("host:5173/") and a bare __HMR_HOSTNAME__
+	// "host" with a separate numeric __HMR_PORT__ 5173 — so replace the full
+	// host:port first (drops the port → 443/wss default), then the dev port
+	// number, then the bare host.
+	if s.opts.ViteHostRewrite {
+		if pub := s.publicHost(); pub != "" {
+			up := s.opts.Upstream
+			text = strings.ReplaceAll(text, up, pub)
+			if _, port, err := net.SplitHostPort(up); err == nil && port != "" {
+				text = strings.ReplaceAll(text, port, "443")
+			}
+			if host := hostOnly(up); host != "" && !strings.EqualFold(host, pub) {
+				text = strings.ReplaceAll(text, host, pub)
+			}
+		}
+	}
+
 	// Swap the upstream host in any remaining absolute app URLs.
 	localHost := hostOnly(s.opts.Upstream)
 	pub := s.publicHost()

@@ -47,6 +47,16 @@ type Options struct {
 	// self-signed cert (e.g. a Vite dev server on https://<site>:5173).
 	UpstreamHTTPS bool
 
+	// ViteHostRewrite, when set, makes the body rewriter replace every
+	// mention of the upstream's host (and host:port) with the tunnel's
+	// public host — not just absolute URLs. A Vite dev server configured
+	// with a fixed HMR host (laravel-vite-plugin's detectTls) bakes that
+	// host and port into @vite/client as the HMR WebSocket target
+	// (directSocketHost "host:5173/" and a bare __HMR_HOSTNAME__/__HMR_PORT__),
+	// so the browser would otherwise connect HMR straight to <site>.test:5173
+	// instead of through the tunnel. Used only on the dev-server tunnel.
+	ViteHostRewrite bool
+
 	// TunnelType is "http" (default) or "tcp". TCP tunnels expose a raw
 	// byte stream on a server-allocated port rather than an HTTP subdomain.
 	TunnelType string
