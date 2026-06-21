@@ -15,6 +15,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"sync"
 	"time"
 
 	"github.com/coder/websocket"
@@ -76,6 +77,12 @@ type Options struct {
 	// text bodies, each "from=to" (e.g. a Vite dev-server URL → its own public
 	// tunnel URL). Applied in addition to the automatic upstream-host swap.
 	Rewrites []string
+
+	// ViteRewrite, when non-nil, is a live from→to replacement applied to
+	// rewritten bodies — used for a Vite dev server whose tunnel comes and
+	// goes while the main tunnel stays up. It's read per request so the value
+	// can change (dev server started/stopped) without reconnecting.
+	ViteRewrite *ViteRewrite
 
 	// Recorder, when non-nil, captures each non-upgrade HTTP exchange for
 	// the local inspector. WS-upgrade and TCP tunnels are not recorded —
@@ -450,4 +457,33 @@ func isExpectedCloseErr(err error) bool {
 		}
 	}
 	return false
+}
+
+// ViteRewrite is a concurrency-safe live from→to body replacement. The Vite
+// manager sets it when a dev-server tunnel is up and clears it when the dev
+// server stops; the proxy reads it per request, so the main tunnel never has
+// to reconnect to start or stop rewriting Vite URLs.
+type ViteRewrite struct {
+	mu       sync.RWMutex
+	from, to string
+}
+
+// NewViteRewrite returns an empty (inactive) ViteRewrite.
+func NewViteRewrite() *ViteRewrite { return &ViteRewrite{} }
+
+// Set activates the replacement.
+func (v *ViteRewrite) Set(from, to string) {
+	v.mu.Lock()
+	v.from, v.to = from, to
+	v.mu.Unlock()
+}
+
+// Clear deactivates the replacement.
+func (v *ViteRewrite) Clear() { v.Set("", "") }
+
+// Get returns the current from,to (both empty when inactive).
+func (v *ViteRewrite) Get() (string, string) {
+	v.mu.RLock()
+	defer v.mu.RUnlock()
+	return v.from, v.to
 }

@@ -16,11 +16,13 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 
 	"path/filepath"
 
@@ -125,6 +127,7 @@ func runShare(args []string) error {
 		noInspector   = fs.Bool("no-inspector", false, "disable the local inspector at 127.0.0.1:<inspector-port>")
 		inspectorPort = fs.Int("inspector-port", 4040, "preferred port for the local inspector (auto-increments if busy)")
 		rewriteAssets = fs.Bool("rewrite-assets", false, "rewrite absolute upstream-host URLs in text responses to the public tunnel URL")
+		viteHot       = fs.String("vite-hot", "", "path to a Laravel/Vite public/hot file; while it exists the dev server is tunnelled + its URL rewritten (implies -rewrite-assets)")
 		rewrites      stringSlice
 	)
 	fs.Var(&rewrites, "rewrite", "literal from=to replacement applied to rewritten text bodies (repeatable; implies -rewrite-assets)")
@@ -205,7 +208,7 @@ func runShare(args []string) error {
 		}
 	}
 
-	err = client.RunWithRetry(ctx, client.Options{
+	base := client.Options{
 		ServerURL:    serverURL,
 		AuthToken:    resolvedToken,
 		Version:      Version,
@@ -218,7 +221,19 @@ func runShare(args []string) error {
 		Rewrites:     rewrites,
 		Recorder:     recorder,
 		Logger:       logger,
-	}, client.RetryOptions{}, announce)
+	}
+
+	// Vite dev-server: watch public/hot. While it exists, tunnel the dev
+	// server and rewrite its URL to the dev tunnel's public URL — without ever
+	// reconnecting the main tunnel (its URL stays stable).
+	if *viteHot != "" {
+		base.RewriteBody = true
+		rw := client.NewViteRewrite()
+		base.ViteRewrite = rw
+		go runViteManager(ctx, *viteHot, base, rw, logger)
+	}
+
+	err = client.RunWithRetry(ctx, base, client.RetryOptions{}, announce)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil // user quit
@@ -391,3 +406,97 @@ func normalizeUpstream(s string) string {
 type devNull struct{}
 
 func (devNull) Write(p []byte) (int, error) { return len(p), nil }
+
+// runViteManager watches a Laravel/Vite public/hot file. While it exists it
+// keeps a dev-server tunnel up and points the main tunnel's ViteRewrite at it;
+// when it disappears it tears the dev tunnel down and clears the rewrite. The
+// main tunnel never reconnects, so its public URL stays stable.
+func runViteManager(ctx context.Context, hotPath string, base client.Options, rw *client.ViteRewrite, logger *log.Logger) {
+	var cancel context.CancelFunc
+	prev := "\x00" // sentinel so the first observation always acts
+	stop := func() {
+		if cancel != nil {
+			cancel()
+			cancel = nil
+		}
+		rw.Clear()
+	}
+	defer stop()
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			cur := readHotFile(hotPath)
+			if cur == prev {
+				continue
+			}
+			prev = cur
+			stop()
+			if cur == "" {
+				if logger != nil {
+					logger.Printf("vite: dev server stopped — serving built assets")
+				}
+				continue
+			}
+			up, err := viteUpstream(cur)
+			if err != nil {
+				continue
+			}
+			vctx, vcancel := context.WithCancel(ctx)
+			cancel = vcancel
+			vopts := base
+			vopts.Upstream = up
+			vopts.Subdomain = ""      // a separate random subdomain for the dev server
+			vopts.PreventCORS = true  // its assets load cross-origin from the app tunnel
+			vopts.RewriteBody = false // the dev server serves raw assets; nothing to rewrite
+			vopts.ViteRewrite = nil
+			hot := cur
+			go func() {
+				_ = client.RunWithRetry(vctx, vopts, client.RetryOptions{}, func(info protocol.Authenticated) {
+					pub := info.Subdomain
+					if info.ServerHost != "" {
+						pub = info.Subdomain + "." + info.ServerHost
+					}
+					scheme := base.PublicScheme
+					if scheme == "" {
+						scheme = "https"
+					}
+					rw.Set(hot, scheme+"://"+pub)
+					if logger != nil {
+						logger.Printf("vite: dev server tunnelled → %s://%s", scheme, pub)
+					}
+				})
+			}()
+		}
+	}
+}
+
+func readHotFile(path string) string {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(b))
+}
+
+func viteUpstream(hot string) (string, error) {
+	u, err := url.Parse(hot)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("bad vite hot url %q", hot)
+	}
+	host, port := u.Hostname(), u.Port()
+	if port == "" {
+		if u.Scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	if host == "::1" || host == "localhost" || host == "" {
+		host = "127.0.0.1"
+	}
+	return net.JoinHostPort(host, port), nil
+}

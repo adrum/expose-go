@@ -547,6 +547,12 @@ func (s *Session) rewriteBody(body []byte) []byte {
 			text = strings.ReplaceAll(text, r[:i], r[i+1:])
 		}
 	}
+	// Live Vite dev-server mapping (started/stopped while the tunnel stays up).
+	if s.opts.ViteRewrite != nil {
+		if from, to := s.opts.ViteRewrite.Get(); from != "" && to != "" {
+			text = strings.ReplaceAll(text, from, to)
+		}
+	}
 	return []byte(text)
 }
 
