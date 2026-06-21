@@ -186,6 +186,20 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 	parsed.URL.Scheme = "http"
 	parsed.URL.Host = s.opts.Upstream
 
+	// Standard reverse-proxy forwarded headers: the request reached the public
+	// edge over HTTPS on the public host, even though we forward it to the
+	// local site over plain HTTP. Without X-Forwarded-Proto a server/app that
+	// force-redirects HTTP→HTTPS sends the browser straight back to the public
+	// URL — an infinite tunnel redirect loop.
+	proto := s.opts.PublicScheme
+	if proto == "" {
+		proto = "https"
+	}
+	parsed.Header.Set("X-Forwarded-Proto", proto)
+	if ph := s.publicHost(); ph != "" {
+		parsed.Header.Set("X-Forwarded-Host", ph)
+	}
+
 	resp, err := upstreamClient.Do(parsed.WithContext(ctx))
 	if err != nil {
 		// Record the synthetic 502 so the operator can see the failure
