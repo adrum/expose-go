@@ -13,6 +13,16 @@ import (
 // docs/client-config.md §4.1 is accepted; anything else produces a precise
 // file:line error.
 func parsePHPConfig(data []byte, path string) (any, error) {
+	return parsePHPConfigMode(data, path, false)
+}
+
+// parsePHPConfigMode is parsePHPConfig with an optional lenient mode. When
+// lenient, a top-level array entry whose value the tier-1 evaluator can't
+// represent is skipped instead of aborting the whole parse — the config
+// loader uses this so a server-oriented key (a closure, implode(), …) the
+// client never reads doesn't discard the auth token and servers alongside it.
+// The strict path (lenient=false) preserves the precise file:line error.
+func parsePHPConfigMode(data []byte, path string, lenient bool) (any, error) {
 	p := &phpParser{src: string(data), path: path, line: 1, col: 1}
 	p.skipPHPOpen()
 	p.skipWS()
@@ -20,7 +30,14 @@ func parsePHPConfig(data []byte, path string) (any, error) {
 		return nil, p.errorf("expected 'return' at top of file")
 	}
 	p.skipWS()
-	v, err := p.parseExpr()
+	var v any
+	var err error
+	if r, _ := p.peek(); r == '[' && lenient {
+		p.advance()
+		v, err = p.parseArray(']', true)
+	} else {
+		v, err = p.parseExpr()
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -29,6 +46,49 @@ func parsePHPConfig(data []byte, path string) (any, error) {
 		return nil, p.errorf("expected ';' after top-level value")
 	}
 	return v, nil
+}
+
+// skipValue advances past an array-entry value the tier-1 evaluator can't
+// represent (a function call, closure, concatenation, constant fetch, …),
+// stopping just before the ',' or closeRune that ends the entry. It reuses
+// skipWS (comment/whitespace aware) and the string parsers (so delimiters
+// inside strings or comments don't desync it) and tracks bracket depth.
+// Returns false on EOF before a boundary is found.
+func (p *phpParser) skipValue(closeRune rune) bool {
+	depth := 0
+	for {
+		p.skipWS()
+		r, w := p.peek()
+		if w == 0 {
+			return false
+		}
+		switch r {
+		case '\'':
+			if _, err := p.parseSingleString(); err != nil {
+				return false
+			}
+			continue
+		case '"':
+			if _, err := p.parseDoubleString(); err != nil {
+				return false
+			}
+			continue
+		case '(', '[', '{':
+			depth++
+		case ')', ']', '}':
+			if depth == 0 {
+				// A closing bracket at depth 0 is the enclosing array's
+				// close — stop without consuming it.
+				return true
+			}
+			depth--
+		case ',':
+			if depth == 0 {
+				return true
+			}
+		}
+		p.advance()
+	}
 }
 
 type phpParser struct {
@@ -176,7 +236,7 @@ func (p *phpParser) parseExpr() (any, error) {
 	switch {
 	case r == '[':
 		p.advance()
-		return p.parseArray(']')
+		return p.parseArray(']', false)
 	case r == '\'':
 		return p.parseSingleString()
 	case r == '"':
@@ -192,7 +252,7 @@ func (p *phpParser) parseExpr() (any, error) {
 // parseArray reads the body of an array literal up to closeRune. The opening
 // delimiter must already have been consumed. Returns []any when the keys are
 // implicit (sequential 0-based ints), else map[string]any.
-func (p *phpParser) parseArray(closeRune rune) (any, error) {
+func (p *phpParser) parseArray(closeRune rune, recoverEntries bool) (any, error) {
 	type kv struct {
 		hasKey bool
 		key    any
@@ -215,8 +275,27 @@ func (p *phpParser) parseArray(closeRune rune) (any, error) {
 				return nil, p.errorf("expected '=>' after key")
 			}
 			p.skipWS()
+			valStart, vl, vc := p.pos, p.line, p.col
 			val, err := p.parseExpr()
 			if err != nil {
+				// Recovery (top-level config only): the client consumes just a
+				// known subset of keys, so a value the tier-1 evaluator can't
+				// represent (implode(), a closure, concatenation, …) under a
+				// key we ignore must not sink the whole config. Skip the entry
+				// and keep going so auth_token/servers still load.
+				if recoverEntries {
+					p.pos, p.line, p.col = valStart, vl, vc
+					if p.skipValue(closeRune) {
+						p.skipWS()
+						if p.consume(',') {
+							continue
+						}
+						if p.consume(closeRune) {
+							break
+						}
+						continue
+					}
+				}
 				return nil, err
 			}
 			items = append(items, kv{hasKey: true, key: v, value: val})
@@ -449,7 +528,7 @@ func (p *phpParser) parseIdentExpr() (any, error) {
 		if !p.consume('(') {
 			return nil, p.errorf("expected '(' after 'array'")
 		}
-		return p.parseArray(')')
+		return p.parseArray(')', false)
 	}
 	p.skipWS()
 	if strings.HasPrefix(p.src[p.pos:], "::") {

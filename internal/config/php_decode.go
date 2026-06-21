@@ -12,7 +12,7 @@ import (
 // the grammar produces a precise file:line error so the caller (or a future
 // tier-2 evaluator) can recover.
 func decodePHP(data []byte, path string) (Config, error) {
-	raw, err := parsePHPConfig(data, path)
+	raw, err := parsePHPConfigMode(data, path, true)
 	if err != nil {
 		return Config{}, err
 	}
