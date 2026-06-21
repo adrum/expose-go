@@ -7,6 +7,12 @@
 // flip described in docs/protocol.md §3.
 package protocol
 
+import (
+	"encoding/json"
+	"strconv"
+	"strings"
+)
+
 // Control-channel event names.
 //
 // Client → server events are sent on the long-lived control WS or on a
@@ -73,6 +79,52 @@ type AuthenticatedUser struct {
 	CanSpecifySubdomains int `json:"can_specify_subdomains,omitempty"`
 	CanSpecifyDomains    int `json:"can_specify_domains,omitempty"`
 	CanShareTCPPorts     int `json:"can_share_tcp_ports,omitempty"`
+}
+
+// UnmarshalJSON tolerates the loosely-typed upstream PHP server, which may
+// serialize the user id and the can_* flags as numbers, numeric strings, or
+// booleans depending on its database driver and version. Without this, a
+// string user.id (e.g. from a server backing user ids with UUIDs/strings)
+// would fail decode with "cannot unmarshal string into Go struct field ...
+// of type int" and the whole tunnel would drop right after authentication.
+func (u *AuthenticatedUser) UnmarshalJSON(b []byte) error {
+	var raw struct {
+		ID                   json.RawMessage `json:"id"`
+		CanSpecifySubdomains json.RawMessage `json:"can_specify_subdomains"`
+		CanSpecifyDomains    json.RawMessage `json:"can_specify_domains"`
+		CanShareTCPPorts     json.RawMessage `json:"can_share_tcp_ports"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return err
+	}
+	u.ID = looseInt(raw.ID)
+	u.CanSpecifySubdomains = looseInt(raw.CanSpecifySubdomains)
+	u.CanSpecifyDomains = looseInt(raw.CanSpecifyDomains)
+	u.CanShareTCPPorts = looseInt(raw.CanShareTCPPorts)
+	return nil
+}
+
+// looseInt coerces a JSON number, numeric string, or boolean into an int.
+// Anything it can't interpret becomes 0.
+func looseInt(raw json.RawMessage) int {
+	s := strings.TrimSpace(string(raw))
+	if s == "" || s == "null" {
+		return 0
+	}
+	s = strings.Trim(s, `"`) // unwrap a JSON string
+	switch s {
+	case "", "false":
+		return 0
+	case "true":
+		return 1
+	}
+	if n, err := strconv.Atoi(s); err == nil {
+		return n
+	}
+	if f, err := strconv.ParseFloat(s, 64); err == nil {
+		return int(f)
+	}
+	return 0
 }
 
 // Authenticated is sent by the server on successful authenticate.
