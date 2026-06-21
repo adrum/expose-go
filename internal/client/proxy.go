@@ -10,6 +10,8 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -200,6 +202,12 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 		parsed.Header.Set("X-Forwarded-Host", ph)
 	}
 
+	// To rewrite text bodies we need them uncompressed, so ask the upstream
+	// for identity encoding. (Localhost, so the bandwidth cost is nil.)
+	if s.opts.RewriteBody {
+		parsed.Header.Del("Accept-Encoding")
+	}
+
 	resp, err := upstreamClient.Do(parsed.WithContext(ctx))
 	if err != nil {
 		// Record the synthetic 502 so the operator can see the failure
@@ -219,6 +227,44 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 	defer resp.Body.Close()
 
 	s.rewriteResponseHeaders(resp)
+
+	// Body rewriting: for text responses (HTML/CSS/JS/JSON), swap the upstream
+	// host (and any explicit Rewrites pairs) for the public tunnel URL so a
+	// local app's absolute asset URLs resolve over the tunnel. We must buffer
+	// the whole body to do this, then send it with a corrected Content-Length.
+	if s.opts.RewriteBody && isRewritableContentType(resp.Header.Get("Content-Type")) {
+		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBody+1))
+		if rerr == nil && len(body) <= maxRewriteBody {
+			body = s.rewriteBody(body)
+			resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+			resp.Header.Del("Transfer-Encoding")
+			var hdr bytes.Buffer
+			fmt.Fprintf(&hdr, "HTTP/%d.%d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.Status)
+			if err := resp.Header.Write(&hdr); err != nil {
+				return fmt.Errorf("write response headers: %w", err)
+			}
+			hdr.WriteString("\r\n")
+			if err := proxy.SendBinary(ctx, hdr.Bytes()); err != nil {
+				return fmt.Errorf("send response headers: %w", err)
+			}
+			if err := proxy.SendBinary(ctx, body); err != nil {
+				return err
+			}
+			if s.opts.Recorder != nil {
+				respCap = newCappedSink(recordedBodyMax)
+				respCap.Write(hdr.Bytes())
+				respCap.Write(body)
+			}
+			s.recordExchange(ctx, parsed, started, requestHeaderBytes, reqCap, resp.StatusCode, respCap)
+			return nil
+		}
+		// Too large or read error → fall through to streaming with whatever's
+		// already buffered prepended.
+		resp.Body = struct {
+			io.Reader
+			io.Closer
+		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
+	}
 
 	// Send status + headers as one frame.
 	var hdr bytes.Buffer
@@ -446,6 +492,70 @@ func (s *Session) publicHost() string {
 		return s.info.Subdomain
 	}
 	return s.info.Subdomain + "." + s.info.ServerHost
+}
+
+// maxRewriteBody caps the body size we buffer to rewrite. Larger responses
+// stream through untouched (a built JS bundle over this is unusual; assets
+// referencing the local host are in the HTML head and small CSS/JS).
+const maxRewriteBody = 16 << 20 // 16 MiB
+
+// isRewritableContentType reports whether a Content-Type is text we should
+// scan for absolute local URLs.
+func isRewritableContentType(ct string) bool {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	for _, p := range []string{
+		"text/html", "text/css", "application/javascript", "text/javascript",
+		"application/json", "application/manifest+json", "application/ld+json",
+		"text/xml", "application/xml",
+	} {
+		if strings.HasPrefix(ct, p) {
+			return true
+		}
+	}
+	return false
+}
+
+// rewriteBody swaps absolute upstream-host URLs for the public tunnel host
+// (so a built app's APP_URL asset links resolve over the tunnel), then applies
+// any explicit from=to Rewrites pairs (e.g. a Vite dev-server URL → its own
+// public tunnel URL).
+func (s *Session) rewriteBody(body []byte) []byte {
+	text := string(body)
+
+	localHost := hostOnly(s.opts.Upstream)
+	pub := s.publicHost()
+	if localHost != "" && pub != "" && !strings.EqualFold(localHost, pub) {
+		scheme := s.opts.PublicScheme
+		if scheme == "" {
+			scheme = "https"
+		}
+		// Match http(s)://host or scheme-relative //host, case-insensitively,
+		// bounded by a URL delimiter so we don't clip a longer hostname.
+		re := regexp.MustCompile(`(?i)(https?:)?//` + regexp.QuoteMeta(localHost) + `([/:?"'#\s\\]|$)`)
+		text = re.ReplaceAllStringFunc(text, func(m string) string {
+			sub := re.FindStringSubmatch(m)
+			delim := sub[2]
+			if sub[1] == "" { // scheme-relative //host
+				return "//" + pub + delim
+			}
+			return scheme + "://" + pub + delim
+		})
+	}
+
+	for _, r := range s.opts.Rewrites {
+		if i := strings.IndexByte(r, '='); i > 0 {
+			text = strings.ReplaceAll(text, r[:i], r[i+1:])
+		}
+	}
+	return []byte(text)
+}
+
+// hostOnly returns the host part of a host:port (or the input unchanged).
+func hostOnly(hostport string) string {
+	if h, _, err := net.SplitHostPort(hostport); err == nil {
+		return h
+	}
+	return hostport
 }
 
 // isLocalUpstreamHost reports whether host (from a URL) points at the

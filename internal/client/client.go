@@ -65,6 +65,18 @@ type Options struct {
 	// Access-Control-Allow-Origin: * on every non-upgrade upstream response.
 	PreventCORS bool
 
+	// RewriteBody, when true, rewrites text responses (HTML/CSS/JS/JSON) so a
+	// local app's absolute URLs resolve over the tunnel: the upstream host is
+	// swapped for the public tunnel host automatically, plus any explicit
+	// Rewrites pairs are applied. Needed for apps that emit absolute asset
+	// URLs (Laravel APP_URL, a Vite dev-server URL, etc.).
+	RewriteBody bool
+
+	// Rewrites are extra literal from=>to replacements applied to rewritten
+	// text bodies, each "from=to" (e.g. a Vite dev-server URL → its own public
+	// tunnel URL). Applied in addition to the automatic upstream-host swap.
+	Rewrites []string
+
 	// Recorder, when non-nil, captures each non-upgrade HTTP exchange for
 	// the local inspector. WS-upgrade and TCP tunnels are not recorded —
 	// their payloads have no HTTP-level structure to surface.

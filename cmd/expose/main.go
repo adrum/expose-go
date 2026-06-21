@@ -116,15 +116,18 @@ func runShare(args []string) error {
 	fs := flag.NewFlagSet("expose share", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	var (
-		server     = fs.String("server", "", "expose-server URL (e.g. ws://localhost:8080) or named server from config")
-		token      = fs.String("token", "", "auth token (defaults to config)")
-		subdomain  = fs.String("subdomain", "", "requested subdomain")
-		serverHost = fs.String("server-host", "", "custom server_host (Pro whitelabel)")
+		server        = fs.String("server", "", "expose-server URL (e.g. ws://localhost:8080) or named server from config")
+		token         = fs.String("token", "", "auth token (defaults to config)")
+		subdomain     = fs.String("subdomain", "", "requested subdomain")
+		serverHost    = fs.String("server-host", "", "custom server_host (Pro whitelabel)")
 		quiet         = fs.Bool("quiet", false, "suppress informational log output")
 		preventCORS   = fs.Bool("prevent-cors", false, "inject Access-Control-Allow-Origin: * on upstream responses")
 		noInspector   = fs.Bool("no-inspector", false, "disable the local inspector at 127.0.0.1:<inspector-port>")
 		inspectorPort = fs.Int("inspector-port", 4040, "preferred port for the local inspector (auto-increments if busy)")
+		rewriteAssets = fs.Bool("rewrite-assets", false, "rewrite absolute upstream-host URLs in text responses to the public tunnel URL")
+		rewrites      stringSlice
 	)
+	fs.Var(&rewrites, "rewrite", "literal from=to replacement applied to rewritten text bodies (repeatable; implies -rewrite-assets)")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: expose share [flags] <local-host>\n\nflags:\n")
 		fs.PrintDefaults()
@@ -211,6 +214,8 @@ func runShare(args []string) error {
 		ServerHost:   *serverHost,
 		PublicScheme: publicSchemeFor(serverURL),
 		PreventCORS:  *preventCORS,
+		RewriteBody:  *rewriteAssets || len(rewrites) > 0,
+		Rewrites:     rewrites,
 		Recorder:     recorder,
 		Logger:       logger,
 	}, client.RetryOptions{}, announce)
@@ -358,6 +363,12 @@ func serverSpecURL(spec config.ServerSpec) string {
 	}
 	return scheme + "://" + net.JoinHostPort(spec.Host, strconv.Itoa(spec.Port))
 }
+
+// stringSlice is a repeatable string flag (e.g. -rewrite a=b -rewrite c=d).
+type stringSlice []string
+
+func (s *stringSlice) String() string     { return strings.Join(*s, ",") }
+func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }
 
 // normalizeUpstream accepts forms like "3000", ":3000", "localhost:3000",
 // "127.0.0.1:3000" and returns a host:port string suitable for http.Client.
