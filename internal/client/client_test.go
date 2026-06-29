@@ -614,8 +614,8 @@ func TestEndToEndInspectorRecorder(t *testing.T) {
 }
 
 type countingRecorder struct {
-	mu     sync.Mutex
-	calls  []client.RecordedExchange
+	mu    sync.Mutex
+	calls []client.RecordedExchange
 }
 
 func (r *countingRecorder) Record(_ context.Context, e client.RecordedExchange) error {

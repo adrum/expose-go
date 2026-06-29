@@ -21,4 +21,4 @@ coverage.html
 
 # Local env
 .env
-.env.local
+*.local*
