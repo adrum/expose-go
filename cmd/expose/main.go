@@ -429,6 +429,52 @@ func (devNull) Write(p []byte) (int, error) { return len(p), nil }
 // keeps a dev-server tunnel up and points the main tunnel's ViteRewrite at it;
 // when it disappears it tears the dev tunnel down and clears the rewrite. The
 // main tunnel never reconnects, so its public URL stays stable.
+// viteTakenRetries bounds how long runViteSession waits for the server to
+// release the dev tunnel's own previous session before giving up.
+const viteTakenRetries = 6
+
+// runViteSession runs the dev-server tunnel, retrying past a "subdomainTaken"
+// refusal.
+//
+// Now that the dev tunnel asks for a FIXED name, a reconnect can race the
+// server's cleanup of our own previous session: the name is still held for a
+// moment, the server refuses with subdomainTaken, and RunWithRetry treats that
+// as fatal and gives up — leaving the dev server untunnelled for the rest of
+// the share. Falling back to a random name would defeat the purpose (the point
+// is that the public host stays put), so wait for the old session to age out
+// and ask again.
+//
+// Any other error ends the session as before; it's logged rather than dropped,
+// because a silently dead dev tunnel is what made this class of bug present as
+// an unexplained CORS failure in the browser.
+func runViteSession(ctx context.Context, opts client.Options, onConnected func(protocol.Authenticated), logger *log.Logger) {
+	backoff := time.Second
+	for attempt := 0; ; attempt++ {
+		err := client.RunWithRetry(ctx, opts, client.RetryOptions{}, onConnected)
+		if err == nil || ctx.Err() != nil {
+			return
+		}
+		var fatal *client.FatalError
+		if !errors.As(err, &fatal) || fatal.Event != protocol.EventSubdomainTaken || attempt >= viteTakenRetries {
+			if logger != nil {
+				logger.Printf("vite: dev server tunnel stopped: %v", err)
+			}
+			return
+		}
+		if logger != nil {
+			logger.Printf("vite: %q still held by the previous session — retrying in %s", opts.Subdomain, backoff)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(backoff):
+		}
+		if backoff < 15*time.Second {
+			backoff *= 2
+		}
+	}
+}
+
 // viteSubdomain derives the dev-server tunnel's subdomain from the main
 // tunnel's. Returns "" while the main tunnel hasn't authenticated, which is the
 // caller's signal to wait rather than fall back to a random name.
@@ -507,7 +553,7 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 			vopts.ViteRewrite = nil
 			hot := cur
 			go func() {
-				_ = client.RunWithRetry(vctx, vopts, client.RetryOptions{}, func(info protocol.Authenticated) {
+				onConnected := func(info protocol.Authenticated) {
 					pub := info.Subdomain
 					if info.ServerHost != "" {
 						pub = info.Subdomain + "." + info.ServerHost
@@ -520,7 +566,8 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 					if logger != nil {
 						logger.Printf("vite: dev server tunnelled → %s://%s", scheme, pub)
 					}
-				})
+				}
+				runViteSession(vctx, vopts, onConnected, logger)
 			}()
 		}
 	}
