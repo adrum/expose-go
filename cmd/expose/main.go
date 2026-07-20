@@ -21,6 +21,7 @@ import (
 	"os/signal"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -194,7 +195,24 @@ func runShare(args []string) error {
 		}
 	}
 
+	// The main tunnel's subdomain, published once it authenticates. The Vite
+	// dev-server tunnel derives its own name from this so that name survives a
+	// reconnect — see runViteManager.
+	var appSubMu sync.Mutex
+	appSub := ""
+	setAppSub := func(s string) {
+		appSubMu.Lock()
+		appSub = s
+		appSubMu.Unlock()
+	}
+	getAppSub := func() string {
+		appSubMu.Lock()
+		defer appSubMu.Unlock()
+		return appSub
+	}
+
 	announce := func(info protocol.Authenticated) {
+		setAppSub(info.Subdomain)
 		if *quiet {
 			return
 		}
@@ -230,7 +248,7 @@ func runShare(args []string) error {
 		base.RewriteBody = true
 		rw := client.NewViteRewrite()
 		base.ViteRewrite = rw
-		go runViteManager(ctx, *viteHot, base, rw, logger)
+		go runViteManager(ctx, *viteHot, base, rw, logger, getAppSub)
 	}
 
 	err = client.RunWithRetry(ctx, base, client.RetryOptions{}, announce)
@@ -411,7 +429,23 @@ func (devNull) Write(p []byte) (int, error) { return len(p), nil }
 // keeps a dev-server tunnel up and points the main tunnel's ViteRewrite at it;
 // when it disappears it tears the dev tunnel down and clears the rewrite. The
 // main tunnel never reconnects, so its public URL stays stable.
-func runViteManager(ctx context.Context, hotPath string, base client.Options, rw *client.ViteRewrite, logger *log.Logger) {
+// viteSubdomain derives the dev-server tunnel's subdomain from the main
+// tunnel's. Returns "" while the main tunnel hasn't authenticated, which is the
+// caller's signal to wait rather than fall back to a random name.
+//
+// It MUST be a pure function of the app subdomain: the whole point is that the
+// dev server keeps the same public host across reconnects, so HTML already
+// served to a browser keeps resolving.
+func viteSubdomain(appSub string) string {
+	if appSub == "" {
+		return ""
+	}
+	return appSub + "-vite"
+}
+
+// appSub returns the main tunnel's subdomain once it has authenticated, or ""
+// before that. The dev-server tunnel's name is derived from it.
+func runViteManager(ctx context.Context, hotPath string, base client.Options, rw *client.ViteRewrite, logger *log.Logger, appSub func() string) {
 	var cancel context.CancelFunc
 	prev := "\x00" // sentinel so the first observation always acts
 	stop := func() {
@@ -445,12 +479,28 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 			if err != nil {
 				continue
 			}
+			// Derive the dev-server subdomain from the main tunnel's, so it is
+			// STABLE. Asking for "" got a fresh random subdomain on every
+			// connect — and RunWithRetry reconnects on any drop, so the dev
+			// server silently moved to a new host. rw.Set only rewrites HTML
+			// served from that point on, so every page the browser had already
+			// loaded kept pointing at the dead subdomain: its asset requests
+			// 404'd at the server (no session by that name) and the browser
+			// reported it as a CORS failure with a null status.
+			app := viteSubdomain(appSub())
+			if app == "" {
+				// Main tunnel hasn't authenticated yet — there's no name to
+				// derive from. Re-arm so the next tick retries this hot file
+				// rather than treating it as already handled.
+				prev = "\x00"
+				continue
+			}
 			vctx, vcancel := context.WithCancel(ctx)
 			cancel = vcancel
 			vopts := base
 			vopts.Upstream = up
 			vopts.UpstreamHTTPS = https  // Vite (Herd/Valet) serves the dev server over TLS
-			vopts.Subdomain = ""         // a separate random subdomain for the dev server
+			vopts.Subdomain = app        // stable across reconnects (see above)
 			vopts.PreventCORS = true     // its assets load cross-origin from the app tunnel
 			vopts.RewriteBody = true     // rewrite the HMR host Vite baked into @vite/client
 			vopts.ViteHostRewrite = true // ...replacing <site>.test[:5173] → this tunnel's host

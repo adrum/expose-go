@@ -179,3 +179,23 @@ func TestMigrateConfigPHPToYAML(t *testing.T) {
 		t.Errorf("-force should overwrite: %v", err)
 	}
 }
+
+// The dev-server tunnel's public host must be derived from the main tunnel's
+// and never random: asking the server for "" got a new subdomain on every
+// reconnect, so pages the browser had already loaded kept requesting assets
+// from a host that no longer existed (404 at the server, surfaced in the
+// browser as a CORS failure with a null status).
+func TestViteSubdomain(t *testing.T) {
+	if got := viteSubdomain("z8qrbfjxoz"); got != "z8qrbfjxoz-vite" {
+		t.Errorf("viteSubdomain = %q, want %q", got, "z8qrbfjxoz-vite")
+	}
+	// Stable across calls — a reconnect must reuse the same name.
+	if viteSubdomain("abc") != viteSubdomain("abc") {
+		t.Error("viteSubdomain is not deterministic")
+	}
+	// Empty means "main tunnel not authenticated yet"; the caller waits rather
+	// than requesting a random subdomain.
+	if got := viteSubdomain(""); got != "" {
+		t.Errorf("viteSubdomain(\"\") = %q, want \"\"", got)
+	}
+}
