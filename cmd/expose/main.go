@@ -433,6 +433,22 @@ func (devNull) Write(p []byte) (int, error) { return len(p), nil }
 // release the dev tunnel's own previous session before giving up.
 const viteTakenRetries = 6
 
+// viteRestartDelay paces restarts after a dev-tunnel session dies on its own.
+// Long enough that a permanently fatal refusal (bad token, say) retries at a
+// readable cadence instead of spinning, short enough that a real blip is
+// invisible to whoever is looking at the shared URL.
+//
+// viteHotPollInterval is how often the hot file is re-read.
+//
+// Both are vars, not consts, and the session runner is indirected through
+// runViteSessionFn, purely so the restart logic is testable without a real
+// server and without a 15-second test. Nothing reassigns them in production.
+var (
+	viteRestartDelay    = 15 * time.Second
+	viteHotPollInterval = time.Second
+	runViteSessionFn    = runViteSession
+)
+
 // runViteSession runs the dev-server tunnel, retrying past a "subdomainTaken"
 // refusal.
 //
@@ -450,7 +466,13 @@ const viteTakenRetries = 6
 func runViteSession(ctx context.Context, opts client.Options, onConnected func(protocol.Authenticated), logger *log.Logger) {
 	backoff := time.Second
 	for attempt := 0; ; attempt++ {
-		err := client.RunWithRetry(ctx, opts, client.RetryOptions{}, onConnected)
+		// RetryForever, not the default 3×10s. The main tunnel can afford to
+		// give up — it runs on the foreground goroutine, so its death ends the
+		// process and the supervisor starts a fresh share. Nothing watches this
+		// one: it lives in a goroutine, and when it gave up after ~30s of
+		// network trouble the share carried on with a dead dev tunnel and no
+		// signal beyond one log line.
+		err := client.RunWithRetry(ctx, opts, client.RetryOptions{MaxRetries: client.RetryForever}, onConnected)
 		if err == nil || ctx.Err() != nil {
 			return
 		}
@@ -502,12 +524,21 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 		rw.Clear()
 	}
 	defer stop()
-	ticker := time.NewTicker(time.Second)
+	ticker := time.NewTicker(viteHotPollInterval)
 	defer ticker.Stop()
+	// Signalled when a dev-tunnel session ends on its own (a fatal refusal
+	// survives even RetryForever). Buffered + non-blocking send, and `prev` is
+	// only ever touched by this goroutine, so the session goroutine can report
+	// its death without racing the manager.
+	rearm := make(chan struct{}, 1)
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-rearm:
+			// Force the next tick to treat the (unchanged) hot file as new,
+			// which tears down the dead session and starts a fresh one.
+			prev = "\x00"
 		case <-ticker.C:
 			cur := readHotFile(hotPath)
 			if cur == prev {
@@ -567,7 +598,26 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 						logger.Printf("vite: dev server tunnelled → %s://%s", scheme, pub)
 					}
 				}
-				runViteSession(vctx, vopts, onConnected, logger)
+				runViteSessionFn(vctx, vopts, onConnected, logger)
+				// Distinguish "we cancelled it" (hot file changed, or the
+				// share is shutting down) from "it died". Only the latter
+				// needs a restart: the main tunnel is still serving HTML that
+				// references this dev tunnel's public host, so leaving it dead
+				// makes every asset request 404 at the server — which reaches
+				// the browser as a text/html MIME error and a CORS failure
+				// with a null status, nowhere near the real cause.
+				if vctx.Err() != nil {
+					return
+				}
+				select {
+				case <-time.After(viteRestartDelay):
+				case <-ctx.Done():
+					return
+				}
+				select {
+				case rearm <- struct{}{}:
+				default: // a restart is already pending
+				}
 			}()
 		}
 	}

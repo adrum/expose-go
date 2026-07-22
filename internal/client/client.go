@@ -316,7 +316,11 @@ func (s *Session) Run(ctx context.Context) error {
 // RetryOptions controls the reconnect behavior of RunWithRetry.
 //
 // MaxRetries is the number of additional connect attempts after a failure.
-// 0 uses the package default (3). A negative value disables retries.
+// 0 uses the package default (3). A negative value (RetryForever) retries
+// without limit — the give-up check below is guarded on MaxRetries > 0, so a
+// negative never trips it. (This comment previously claimed a negative
+// DISABLED retries, which is the opposite of what the code does. No caller
+// passed one, so the text was simply wrong rather than the behavior.)
 //
 // Backoff is the constant linear delay between attempts. 0 uses
 // DefaultBackoff. The spec calls for a constant interval; an exponential
@@ -333,6 +337,13 @@ type RetryOptions struct {
 const (
 	DefaultMaxRetries = 3
 	DefaultBackoff    = 10 * time.Second
+
+	// RetryForever reconnects without a cap. For a tunnel nothing is
+	// watching — the Vite dev-server tunnel, which no supervisor restarts
+	// because its death doesn't end the process — giving up is worse than
+	// retrying: the public host keeps being referenced by already-served
+	// HTML long after the session is gone.
+	RetryForever = -1
 )
 
 // RunWithRetry orchestrates the full client lifecycle with reconnects.
