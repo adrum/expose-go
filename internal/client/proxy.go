@@ -39,20 +39,43 @@ var upstreamClient = &http.Client{
 
 // dialer returns the net.Dialer used to reach the local upstream. When
 // opts.DNSServer is set it resolves names through that DNS server (e.g. the
-// loopback resolver Herd/Valet run for *.test hosts) instead of the system
-// resolver, mirroring the PHP client's --dns.
+// loopback resolver Butler/Herd/Valet run for *.test hosts) instead of the
+// system resolver, mirroring the PHP client's --dns.
 func (s *Session) dialer() *net.Dialer {
-	d := &net.Dialer{}
-	if s.opts.DNSServer != "" {
-		d.Resolver = &net.Resolver{
-			PreferGo: true,
-			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
-				var rd net.Dialer
-				return rd.DialContext(ctx, "udp", net.JoinHostPort(s.opts.DNSServer, "53"))
-			},
-		}
+	return &net.Dialer{Resolver: NewResolver(s.opts.DNSServer)}
+}
+
+// NewResolver returns a *net.Resolver that routes DNS lookups through server,
+// or nil (the system resolver) when server is empty. server may be a bare host
+// (port defaults to 53) or a host:port — Butler passes its embedded resolver as
+// 127.0.0.1:65053, so the port must be honored verbatim rather than forced.
+//
+// This matters because expose ships as a static (CGO_ENABLED=0) binary: the
+// pure Go resolver reads only /etc/resolv.conf and ignores macOS
+// /etc/resolver/<tld>, so it can't resolve <site>.test on its own. Routing
+// lookups through the dev environment's DNS is what makes the loopback origin
+// resolvable.
+func NewResolver(server string) *net.Resolver {
+	if server == "" {
+		return nil
 	}
-	return d
+	addr := dnsServerAddr(server)
+	return &net.Resolver{
+		PreferGo: true,
+		Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, network, addr)
+		},
+	}
+}
+
+// dnsServerAddr normalizes a DNS server spec to host:port, defaulting to the
+// standard port 53 only when the spec carries no port.
+func dnsServerAddr(spec string) string {
+	if _, _, err := net.SplitHostPort(spec); err == nil {
+		return spec // already host:port (e.g. 127.0.0.1:65053)
+	}
+	return net.JoinHostPort(spec, "53")
 }
 
 // httpClient returns the http.Client used to forward non-upgrade requests to

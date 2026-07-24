@@ -139,7 +139,7 @@ func runShare(args []string) error {
 		auth          = fs.String("auth", "", "auth token (alias of -token, matches the PHP client's --auth)")
 		basicAuth     = fs.String("basic-auth", "", "protect the public URL with HTTP Basic auth, given as user:password")
 		magicAuth     = fs.String("magic-auth", "", "protect the public URL with an email login gate; comma-separated allowed emails or @domains, empty for any valid email")
-		dns           = fs.String("dns", "", "resolve the local host through this DNS server (e.g. 127.0.0.1 for Herd/Valet .test domains)")
+		dns           = fs.String("dns", "", "resolve the local host through this DNS server, host or host:port (e.g. 127.0.0.1 for Herd/Valet, or 127.0.0.1:65053 for Butler's embedded resolver)")
 		domain        = fs.String("domain", "", "custom public domain / server_host for the tunnel (Pro whitelabel; matches PHP --domain)")
 		qr            = fs.Bool("qr", false, "print a QR code of the public URL")
 		qrCode        = fs.Bool("qr-code", false, "alias of -qr")
@@ -236,6 +236,11 @@ func runShare(args []string) error {
 		}
 	}
 
+	// DNS override for resolving the upstream (see NewResolver). Shared by the
+	// tunnel dialer and the inspector's replay dialer so both reach a
+	// loopback-served *.test origin.
+	dnsServer := resolveDNS(*dns, set["dns"], cfg)
+
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -243,9 +248,10 @@ func runShare(args []string) error {
 	if !*noInspector {
 		dbPath := filepath.Join(os.TempDir(), fmt.Sprintf("expose-inspector-%d.db", os.Getpid()))
 		// Replay sends raw request bytes straight to the upstream — no WS
-		// tunnel involvement. Same target the client itself dials.
+		// tunnel involvement. Same target (and resolver) the client itself dials.
+		resolver := client.NewResolver(dnsServer)
 		dialer := func(dctx context.Context) (net.Conn, error) {
-			var d net.Dialer
+			d := net.Dialer{Resolver: resolver}
 			return d.DialContext(dctx, "tcp", upstream)
 		}
 		insp, err := inspector.Start(inspector.Options{
@@ -322,7 +328,7 @@ func runShare(args []string) error {
 		MagicAuth:         magicAuthEnabled,
 		MagicAuthPatterns: magicAuthPatterns,
 		MagicAuthSecret:   magicAuthSecret,
-		DNSServer:         resolveDNS(*dns, set["dns"], cfg),
+		DNSServer:         dnsServer,
 		RewriteBody:       *rewriteAssets || len(rewrites) > 0,
 		Rewrites:          rewrites,
 		Recorder:          recorder,
