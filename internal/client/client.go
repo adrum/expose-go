@@ -100,6 +100,28 @@ type Options struct {
 	// can change (dev server started/stopped) without reconnecting.
 	ViteRewrite *ViteRewrite
 
+	// BasicAuth, when non-empty, gates every public request behind HTTP Basic
+	// authentication enforced by the client (the origin never sees the
+	// challenge). The value is "username:password", mirroring the PHP client's
+	// --basicAuth. Visitors without matching credentials get a 401 with a
+	// WWW-Authenticate: Basic realm=Expose challenge.
+	BasicAuth string
+
+	// MagicAuth, when true, gates every public request behind an email login
+	// form served by the client, mirroring the PHP client's --magic-auth. A
+	// visitor submits an email, and if it matches MagicAuthPatterns (or any
+	// email when the list is empty) the client sets a signed cookie and lets
+	// the request through. MagicAuthSecret keys the cookie's HMAC.
+	MagicAuth         bool
+	MagicAuthPatterns []string
+	MagicAuthSecret   string
+
+	// DNSServer, when non-empty, is the address of a DNS resolver (e.g.
+	// "127.0.0.1") the client dials the upstream through, mirroring the PHP
+	// client's --dns. Needed when the local host is a *.test name served by a
+	// loopback resolver (Herd/Valet/dnsmasq) the system resolver can't see.
+	DNSServer string
+
 	// Recorder, when non-nil, captures each non-upgrade HTTP exchange for
 	// the local inspector. WS-upgrade and TCP tunnels are not recorded —
 	// their payloads have no HTTP-level structure to surface.
@@ -146,6 +168,9 @@ type Session struct {
 	conn    *protocol.Conn
 	info    protocol.Authenticated
 	ctrlURL string // the resolved control-channel URL, used for dialling proxy WSes
+
+	clientOnce sync.Once
+	client     *http.Client // upstream HTTP client, DNS-aware when opts.DNSServer is set
 }
 
 // Info returns the server's authenticated reply (subdomain, server_host, etc.).

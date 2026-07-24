@@ -37,6 +37,46 @@ var upstreamClient = &http.Client{
 	},
 }
 
+// dialer returns the net.Dialer used to reach the local upstream. When
+// opts.DNSServer is set it resolves names through that DNS server (e.g. the
+// loopback resolver Herd/Valet run for *.test hosts) instead of the system
+// resolver, mirroring the PHP client's --dns.
+func (s *Session) dialer() *net.Dialer {
+	d := &net.Dialer{}
+	if s.opts.DNSServer != "" {
+		d.Resolver = &net.Resolver{
+			PreferGo: true,
+			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				var rd net.Dialer
+				return rd.DialContext(ctx, "udp", net.JoinHostPort(s.opts.DNSServer, "53"))
+			},
+		}
+	}
+	return d
+}
+
+// httpClient returns the http.Client used to forward non-upgrade requests to
+// the upstream. Without a custom DNS server it reuses the shared package
+// client; with one it builds a client whose transport dials through the
+// configured resolver. Built once per session.
+func (s *Session) httpClient() *http.Client {
+	if s.opts.DNSServer == "" {
+		return upstreamClient
+	}
+	s.clientOnce.Do(func() {
+		s.client = &http.Client{
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+				DialContext:     s.dialer().DialContext,
+			},
+		}
+	})
+	return s.client
+}
+
 // handleProxy opens a fresh proxy WS, registers it against the request_id
 // from a createProxy event, and forwards the public request to the local
 // upstream. Two modes:
@@ -98,14 +138,13 @@ func (s *Session) handleUpgrade(ctx context.Context, proxy *protocol.Conn, heade
 		// Vite serves HMR over wss:// from a TLS dev server — dial TLS,
 		// skipping verification of its self-signed cert. SNI uses the
 		// upstream host so the dev server selects the right cert.
-		td := &tls.Dialer{Config: &tls.Config{
+		td := &tls.Dialer{NetDialer: s.dialer(), Config: &tls.Config{
 			InsecureSkipVerify: true,
 			ServerName:         hostOnly(s.opts.Upstream),
 		}}
 		upstream, err = td.DialContext(ctx, "tcp", s.opts.Upstream)
 	} else {
-		dialer := net.Dialer{}
-		upstream, err = dialer.DialContext(ctx, "tcp", s.opts.Upstream)
+		upstream, err = s.dialer().DialContext(ctx, "tcp", s.opts.Upstream)
 	}
 	if err != nil {
 		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, "expose: dial upstream: "+err.Error())
@@ -204,12 +243,28 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 		parsed.Body = io.NopCloser(io.TeeReader(parsed.Body, reqCap))
 	}
 
+	// Client-side access control (basic auth / magic auth). When a request is
+	// not authorized the origin is never contacted; we send the synthetic
+	// challenge or login form straight back to the visitor.
+	if authResp := s.authResponse(parsed); authResp != nil {
+		return s.deliverResponse(ctx, proxy, parsed, started, requestHeaderBytes, reqCap, authResp)
+	}
+
 	parsed.RequestURI = ""
 	parsed.URL.Scheme = "http"
 	if s.opts.UpstreamHTTPS {
 		parsed.URL.Scheme = "https"
 	}
 	parsed.URL.Host = s.opts.Upstream
+
+	// When the origin is a routable name (a dev environment that demuxes on
+	// Host/SNI — e.g. a secured Butler/Herd/Valet site at access.test), forward
+	// the origin host as the Host header so the site's router matches, instead
+	// of leaking the public tunnel host. Bare-IP / localhost upstreams keep the
+	// public Host, which local apps commonly rely on for absolute URLs.
+	if isRoutableName(hostOnly(s.opts.Upstream)) {
+		parsed.Host = originHostHeader(s.opts.Upstream, s.opts.UpstreamHTTPS)
+	}
 
 	// Standard reverse-proxy forwarded headers: the request reached the public
 	// edge over HTTPS on the public host, even though we forward it to the
@@ -231,7 +286,7 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 		parsed.Header.Del("Accept-Encoding")
 	}
 
-	resp, err := upstreamClient.Do(parsed.WithContext(ctx))
+	resp, err := s.httpClient().Do(parsed.WithContext(ctx))
 	if err != nil {
 		// Record the synthetic 502 so the operator can see the failure
 		// in the inspector alongside successful traffic.
@@ -333,6 +388,40 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 			return err
 		}
 	}
+}
+
+// deliverResponse serializes a fully-buffered synthetic response (from the
+// auth gate), sends it over the proxy WS with a correct Content-Length, and
+// records the exchange. Used when the client answers a request itself instead
+// of forwarding it to the upstream.
+func (s *Session) deliverResponse(ctx context.Context, proxy *protocol.Conn, parsed *http.Request, started time.Time, requestHeaderBytes []byte, reqCap *cappedSink, resp *http.Response) error {
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+
+	statusText := resp.Status
+	if statusText == "" {
+		statusText = strconv.Itoa(resp.StatusCode) + " " + http.StatusText(resp.StatusCode)
+	}
+	var hdr bytes.Buffer
+	fmt.Fprintf(&hdr, "HTTP/1.1 %s\r\n", statusText)
+	if err := resp.Header.Write(&hdr); err != nil {
+		return fmt.Errorf("write response headers: %w", err)
+	}
+	hdr.WriteString("\r\n")
+	if err := proxy.SendBinary(ctx, hdr.Bytes()); err != nil {
+		return fmt.Errorf("send response headers: %w", err)
+	}
+	if err := proxy.SendBinary(ctx, body); err != nil {
+		return err
+	}
+	if s.opts.Recorder != nil {
+		respCap := newCappedSink(recordedBodyMax)
+		respCap.Write(hdr.Bytes())
+		respCap.Write(body)
+		s.recordExchange(ctx, parsed, started, requestHeaderBytes, reqCap, resp.StatusCode, respCap)
+	}
+	return nil
 }
 
 const recordedBodyMax = 1 << 20 // 1 MiB, matches docs/protocol.md §11
@@ -610,6 +699,31 @@ func hostOnly(hostport string) string {
 		return h
 	}
 	return hostport
+}
+
+// isRoutableName reports whether host is a DNS name a dev environment would
+// route on (as opposed to a bare loopback address). Empty, "localhost", and IP
+// literals are not — those are ordinary local upstreams.
+func isRoutableName(host string) bool {
+	if host == "" || host == "localhost" {
+		return false
+	}
+	return net.ParseIP(host) == nil
+}
+
+// originHostHeader returns the Host header to send to a named origin: the host
+// alone when the port is the scheme default (443 for https, 80 for http), or
+// host:port otherwise. This matches what a browser hitting the site directly
+// would send, so the origin's Host router sees the value it expects.
+func originHostHeader(upstream string, https bool) string {
+	host, port, err := net.SplitHostPort(upstream)
+	if err != nil {
+		return upstream
+	}
+	if (https && port == "443") || (!https && port == "80") {
+		return host
+	}
+	return upstream
 }
 
 // isLocalUpstreamHost reports whether host (from a URL) points at the
