@@ -1,0 +1,170 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/adrum/expose-go/internal/config"
+	"github.com/adrum/expose-go/internal/devenv"
+)
+
+func TestResolveDNS(t *testing.T) {
+	systemDNS := config.Config{DNS: config.DNSSetting{UseSystem: true}}
+	addrDNS := config.Config{DNS: config.DNSSetting{Address: "127.0.0.1"}}
+	tests := []struct {
+		name    string
+		val     string
+		flagSet bool
+		cfg     config.Config
+		want    string
+	}{
+		{"unset with system-resolver config", "", false, systemDNS, ""},
+		{"unset honors config address", "", false, addrDNS, "127.0.0.1"},
+		{"flag overrides config", "8.8.8.8", true, addrDNS, "8.8.8.8"},
+		{"bare flag defaults to loopback", "", true, systemDNS, "127.0.0.1"},
+		{"whitespace-only value defaults to loopback", "   ", true, systemDNS, "127.0.0.1"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveDNS(tc.val, tc.flagSet, tc.cfg); got != tc.want {
+				t.Fatalf("resolveDNS(%q, %v) = %q, want %q", tc.val, tc.flagSet, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveConnectURL(t *testing.T) {
+	cfg := config.Config{
+		DefaultServer: "main",
+		Servers:       map[string]config.ServerSpec{"main": {Host: "expose.example.com", Port: 443}},
+	}
+	tests := []struct {
+		name       string
+		serverFlag string
+		serverSet  bool
+		serverHost string
+		serverPort int
+		want       string
+	}{
+		{"plain server URL", "ws://localhost:8080", true, "", 0, "ws://localhost:8080"},
+		{"default server from config", "", false, "", 0, "wss://expose.example.com:443"},
+		{"server-host alone defaults to 443/wss", "", false, "custom.example.com", 0, "wss://custom.example.com:443"},
+		{"server-host and port alone", "", false, "custom.example.com", 8080, "ws://custom.example.com:8080"},
+		{"server-host overrides resolved host", "ws://localhost:8080", true, "override.example.com", 0, "ws://override.example.com:8080"},
+		{"server-port overrides resolved port", "ws://localhost:8080", true, "", 9000, "ws://localhost:9000"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := resolveConnectURL(tc.serverFlag, tc.serverSet, tc.serverHost, tc.serverPort, cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tc.want {
+				t.Fatalf("resolveConnectURL = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectViteHotFileFromSite(t *testing.T) {
+	site := devenv.Site{Name: "app", Path: "/projects/app", Secure: true}
+	want := filepath.Join("/projects/app", "public", "hot")
+	if got := detectViteHotFile(site, true); got != want {
+		t.Fatalf("detectViteHotFile(site) = %q, want %q", got, want)
+	}
+}
+
+func TestDetectViteHotFileCwdFallback(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+
+	if got := detectViteHotFile(devenv.Site{}, false); got != "" {
+		t.Fatalf("no public dir should yield no hot path, got %q", got)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "public"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(dir, "public", "hot")
+	if got := detectViteHotFile(devenv.Site{}, false); got != want {
+		t.Fatalf("detectViteHotFile = %q, want %q", got, want)
+	}
+}
+
+func TestSchemeOf(t *testing.T) {
+	cases := map[string]string{
+		"site.test":         "",
+		"http://site.test":  "http",
+		"https://site.test": "https",
+		"HTTPS://Site.test": "https",
+		"localhost:3000":    "",
+	}
+	for in, want := range cases {
+		if got := schemeOf(in); got != want {
+			t.Errorf("schemeOf(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestNormalizeUpstream(t *testing.T) {
+	tests := []struct {
+		in    string
+		https bool
+		want  string
+	}{
+		{"3000", false, "127.0.0.1:3000"},
+		{":3000", false, "127.0.0.1:3000"},
+		{"localhost:3000", false, "localhost:3000"},
+		{"site.test", false, "site.test:80"},
+		{"site.test", true, "site.test:443"},
+		{"http://site.test", false, "site.test:80"},
+		{"https://site.test", true, "site.test:443"},
+		{"https://site.test:8443", true, "site.test:8443"},
+		{"https://site.test/path", true, "site.test:443"},
+		{"", false, ""},
+	}
+	for _, tc := range tests {
+		if got := normalizeUpstream(tc.in, tc.https); got != tc.want {
+			t.Errorf("normalizeUpstream(%q, %v) = %q, want %q", tc.in, tc.https, got, tc.want)
+		}
+	}
+}
+
+func TestResolveMagicAuthSecretIsDeterministicFromToken(t *testing.T) {
+	a, err := resolveMagicAuthSecret(config.Config{AuthToken: "tok-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := resolveMagicAuthSecret(config.Config{AuthToken: "tok-123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == "" || a != b {
+		t.Fatalf("same token should yield the same non-empty secret: %q vs %q", a, b)
+	}
+
+	other, err := resolveMagicAuthSecret(config.Config{AuthToken: "different"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if other == a {
+		t.Fatal("different tokens should yield different secrets")
+	}
+}
+
+func TestResolveMagicAuthSecretRandomWithoutToken(t *testing.T) {
+	a, err := resolveMagicAuthSecret(config.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := resolveMagicAuthSecret(config.Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if a == "" || b == "" {
+		t.Fatal("ephemeral secret must be non-empty")
+	}
+	if a == b {
+		t.Fatal("ephemeral secrets should differ between runs")
+	}
+}

@@ -11,6 +11,9 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -27,8 +30,11 @@ import (
 
 	"path/filepath"
 
+	qrcode "github.com/skip2/go-qrcode"
+
 	"github.com/adrum/expose-go/internal/client"
 	"github.com/adrum/expose-go/internal/config"
+	"github.com/adrum/expose-go/internal/devenv"
 	"github.com/adrum/expose-go/internal/inspector"
 	"github.com/adrum/expose-go/internal/protocol"
 )
@@ -122,13 +128,22 @@ func runShare(args []string) error {
 		server        = fs.String("server", "", "expose-server URL (e.g. ws://localhost:8080) or named server from config")
 		token         = fs.String("token", "", "auth token (defaults to config)")
 		subdomain     = fs.String("subdomain", "", "requested subdomain")
-		serverHost    = fs.String("server-host", "", "custom server_host (Pro whitelabel)")
+		serverHost    = fs.String("server-host", "", "host of the expose-server to connect to (overrides the -server host; matches PHP --server-host)")
+		serverPort    = fs.Int("server-port", 0, "port of the expose-server to connect to (defaults to 443; matches PHP --server-port)")
 		quiet         = fs.Bool("quiet", false, "suppress informational log output")
 		preventCORS   = fs.Bool("prevent-cors", false, "inject Access-Control-Allow-Origin: * on upstream responses")
 		noInspector   = fs.Bool("no-inspector", false, "disable the local inspector at 127.0.0.1:<inspector-port>")
 		inspectorPort = fs.Int("inspector-port", 4040, "preferred port for the local inspector (auto-increments if busy)")
 		rewriteAssets = fs.Bool("rewrite-assets", false, "rewrite absolute upstream-host URLs in text responses to the public tunnel URL")
 		viteHot       = fs.String("vite-hot", "", "path to a Laravel/Vite public/hot file; while it exists the dev server is tunnelled + its URL rewritten (implies -rewrite-assets)")
+		auth          = fs.String("auth", "", "auth token (alias of -token, matches the PHP client's --auth)")
+		basicAuth     = fs.String("basic-auth", "", "protect the public URL with HTTP Basic auth, given as user:password")
+		magicAuth     = fs.String("magic-auth", "", "protect the public URL with an email login gate; comma-separated allowed emails or @domains, empty for any valid email")
+		dns           = fs.String("dns", "", "resolve the local host through this DNS server (e.g. 127.0.0.1 for Herd/Valet .test domains)")
+		domain        = fs.String("domain", "", "custom public domain / server_host for the tunnel (Pro whitelabel; matches PHP --domain)")
+		qr            = fs.Bool("qr", false, "print a QR code of the public URL")
+		qrCode        = fs.Bool("qr-code", false, "alias of -qr")
+		noViteDetect  = fs.Bool("no-vite-detection", false, "disable automatic Vite dev-server detection (public/hot in the current directory)")
 		rewrites      stringSlice
 	)
 	fs.Var(&rewrites, "rewrite", "literal from=to replacement applied to rewritten text bodies (repeatable; implies -rewrite-assets)")
@@ -143,7 +158,24 @@ func runShare(args []string) error {
 		fs.Usage()
 		return errors.New("exactly one positional argument is required (local host)")
 	}
-	upstream := normalizeUpstream(fs.Arg(0))
+	// Resolve the shared host against the local dev environment once; used both
+	// for the origin scheme (secured sites forward over HTTPS) and Vite hot-file
+	// detection.
+	rawHost := fs.Arg(0)
+	site, siteOK := devenv.DetectSite(rawHost)
+
+	// Origin scheme: an explicit http:// / https:// in the argument wins;
+	// otherwise a dev environment that serves the site over HTTPS (e.g. a
+	// secured Butler/Herd/Valet site) makes us forward over TLS so the site
+	// never issues its http→https redirect.
+	upstreamHTTPS := schemeOf(rawHost) == "https"
+	if schemeOf(rawHost) == "" && siteOK && site.Secure {
+		upstreamHTTPS = true
+	}
+	upstream := normalizeUpstream(rawHost, upstreamHTTPS)
+
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
 	cfg, loc, err := config.Load()
 	if err != nil {
@@ -151,19 +183,64 @@ func runShare(args []string) error {
 		cfg = config.Default()
 	}
 
-	resolvedToken := *token
+	// Auth token precedence: -auth (PHP name) > -token > config.
+	resolvedToken := *auth
+	if resolvedToken == "" {
+		resolvedToken = *token
+	}
 	if resolvedToken == "" {
 		resolvedToken = cfg.AuthToken
 	}
-	serverURL, err := resolveServer(*server, cfg)
+	// Which expose-server to connect to. -server-host / -server-port override
+	// the host/port of the resolved -server URL, matching PHP's --server-host /
+	// --server-port; either alone is enough to define the connection.
+	serverURL, err := resolveConnectURL(*server, set["server"], *serverHost, *serverPort, cfg)
 	if err != nil {
 		return err
+	}
+
+	// Custom public domain (wire server_host). Matches the PHP client: default
+	// to the configured default_domain, drop it when an explicit -server is
+	// chosen, and let -domain override. Note -server-host is the connection
+	// host, NOT the public domain — use -domain for whitelabel.
+	resolvedDomain := ""
+	if cfg.DefaultDomain != nil {
+		resolvedDomain = *cfg.DefaultDomain
+	}
+	if set["server"] {
+		resolvedDomain = ""
+	}
+	if *domain != "" {
+		resolvedDomain = *domain
+	}
+
+	// Magic-auth email gate. The flag being present (even empty) turns it on;
+	// its value is a comma-separated allow-list of emails / @domains.
+	magicAuthEnabled := set["magic-auth"]
+	var magicAuthPatterns []string
+	if magicAuthEnabled && strings.TrimSpace(*magicAuth) != "" {
+		for _, p := range strings.Split(*magicAuth, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				magicAuthPatterns = append(magicAuthPatterns, p)
+			}
+		}
 	}
 
 	logger := log.New(os.Stderr, "[expose] ", log.LstdFlags)
 	if *quiet {
 		logger = log.New(os.Stderr, "", 0)
 		logger.SetOutput(devNull{})
+	}
+
+	magicAuthSecret := ""
+	if magicAuthEnabled {
+		magicAuthSecret, err = resolveMagicAuthSecret(cfg)
+		if err != nil {
+			logger.Printf("warning: magic-auth secret: %v", err)
+		}
+		if cfg.AuthToken == "" {
+			logger.Printf("warning: magic-auth has no auth token to derive a stable secret from; login cookies will not survive a restart")
+		}
 	}
 
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -211,6 +288,7 @@ func runShare(args []string) error {
 		return appSub
 	}
 
+	showQR := *qr || *qrCode
 	announce := func(info protocol.Authenticated) {
 		setAppSub(info.Subdomain)
 		if *quiet {
@@ -220,35 +298,61 @@ func runShare(args []string) error {
 		if host == "" {
 			host = "<server>"
 		}
-		fmt.Printf("expose %s — forwarding https://%s.%s -> http://%s\n", Version, info.Subdomain, host, upstream)
+		scheme := publicSchemeFor(serverURL)
+		publicURL := fmt.Sprintf("%s://%s.%s", scheme, info.Subdomain, host)
+		originScheme := "http"
+		if upstreamHTTPS {
+			originScheme = "https"
+		}
+		fmt.Printf("expose %s — forwarding %s -> %s://%s\n", Version, publicURL, originScheme, upstream)
+		if showQR && info.ServerHost != "" {
+			if code, qerr := qrcode.New(publicURL, qrcode.Medium); qerr == nil {
+				fmt.Println(code.ToSmallString(false))
+			}
+		}
 		if info.Message != "" {
 			fmt.Println(info.Message)
 		}
 	}
 
 	base := client.Options{
-		ServerURL:    serverURL,
-		AuthToken:    resolvedToken,
-		Version:      Version,
-		Upstream:     upstream,
-		Subdomain:    *subdomain,
-		ServerHost:   *serverHost,
-		PublicScheme: publicSchemeFor(serverURL),
-		PreventCORS:  *preventCORS,
-		RewriteBody:  *rewriteAssets || len(rewrites) > 0,
-		Rewrites:     rewrites,
-		Recorder:     recorder,
-		Logger:       logger,
+		ServerURL:         serverURL,
+		AuthToken:         resolvedToken,
+		Version:           Version,
+		Upstream:          upstream,
+		UpstreamHTTPS:     upstreamHTTPS,
+		Subdomain:         *subdomain,
+		ServerHost:        resolvedDomain,
+		PublicScheme:      publicSchemeFor(serverURL),
+		PreventCORS:       *preventCORS,
+		BasicAuth:         *basicAuth,
+		MagicAuth:         magicAuthEnabled,
+		MagicAuthPatterns: magicAuthPatterns,
+		MagicAuthSecret:   magicAuthSecret,
+		DNSServer:         resolveDNS(*dns, set["dns"], cfg),
+		RewriteBody:       *rewriteAssets || len(rewrites) > 0,
+		Rewrites:          rewrites,
+		Recorder:          recorder,
+		Logger:            logger,
 	}
 
 	// Vite dev-server: watch public/hot. While it exists, tunnel the dev
 	// server and rewrite its URL to the dev tunnel's public URL — without ever
-	// reconnecting the main tunnel (its URL stays stable).
-	if *viteHot != "" {
+	// reconnecting the main tunnel (its URL stays stable). The hot-file path is
+	// taken from -vite-hot, or auto-detected from the current directory unless
+	// -no-vite-detection is set (mirroring the PHP client's auto detection).
+	viteHotPath := *viteHot
+	if viteHotPath == "" && !*noViteDetect {
+		if p := detectViteHotFile(site, siteOK); p != "" {
+			viteHotPath = p
+			logger.Printf("vite: watching %s for a dev server (disable with -no-vite-detection)", p)
+		}
+	}
+	if viteHotPath != "" {
 		base.RewriteBody = true
 		rw := client.NewViteRewrite()
 		base.ViteRewrite = rw
-		go runViteManager(ctx, *viteHot, base, rw, logger, getAppSub)
+		go runViteManager(ctx, viteHotPath, base, rw, logger, getAppSub)
 	}
 
 	err = client.RunWithRetry(ctx, base, client.RetryOptions{}, announce)
@@ -403,11 +507,30 @@ type stringSlice []string
 func (s *stringSlice) String() string     { return strings.Join(*s, ",") }
 func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }
 
+// schemeOf returns the lowercase URL scheme prefixing s ("http" or "https"),
+// or "" when s carries no scheme.
+func schemeOf(s string) string {
+	if i := strings.Index(s, "://"); i >= 0 {
+		return strings.ToLower(s[:i])
+	}
+	return ""
+}
+
 // normalizeUpstream accepts forms like "3000", ":3000", "localhost:3000",
-// "127.0.0.1:3000" and returns a host:port string suitable for http.Client.
-func normalizeUpstream(s string) string {
+// "127.0.0.1:3000", "http://site.test", or "https://site.test:8443" and returns
+// a host:port string suitable for http.Client. A scheme prefix is stripped (and
+// must not be doubled back in — see the log line). When no port is given the
+// default follows the scheme: 443 for an HTTPS origin, 80 otherwise.
+func normalizeUpstream(s string, https bool) string {
 	if s == "" {
 		return ""
+	}
+	// Strip a scheme and any trailing path, keeping just host[:port].
+	if i := strings.Index(s, "://"); i >= 0 {
+		s = s[i+3:]
+		if j := strings.IndexByte(s, '/'); j >= 0 {
+			s = s[:j]
+		}
 	}
 	if _, err := strconv.Atoi(s); err == nil {
 		return "127.0.0.1:" + s
@@ -416,9 +539,115 @@ func normalizeUpstream(s string) string {
 		return "127.0.0.1" + s
 	}
 	if !strings.Contains(s, ":") {
+		if https {
+			return s + ":443"
+		}
 		return s + ":80"
 	}
 	return s
+}
+
+// resolveDNS decides which DNS server the client resolves the upstream
+// through, mirroring the PHP client's --dns. Precedence: an explicit -dns flag
+// wins (a bare -dns with no value selects 127.0.0.1, the loopback resolver
+// Herd/Valet run for *.test hosts); otherwise a literal `dns` address from the
+// config file is honored (PHP defaults this to 127.0.0.1). `dns: true` in the
+// config means "use the system resolver", which we represent as no override.
+func resolveDNS(flagVal string, flagSet bool, cfg config.Config) string {
+	if flagSet {
+		if strings.TrimSpace(flagVal) == "" {
+			return "127.0.0.1"
+		}
+		return flagVal
+	}
+	if !cfg.DNS.UseSystem && cfg.DNS.Address != "" {
+		return cfg.DNS.Address
+	}
+	return ""
+}
+
+// resolveConnectURL resolves the expose-server connection URL, applying the
+// PHP-compatible -server-host / -server-port overrides. When -server-host is
+// given without -server it fully defines the connection (default port 443 →
+// wss); otherwise the host/port replace those of the resolved -server URL.
+func resolveConnectURL(serverFlag string, serverSet bool, serverHost string, serverPort int, cfg config.Config) (string, error) {
+	if serverHost != "" && !serverSet {
+		return serverHostPortURL(serverHost, serverPort), nil
+	}
+	base, err := resolveServer(serverFlag, cfg)
+	if err != nil {
+		return "", err
+	}
+	if serverHost == "" && serverPort == 0 {
+		return base, nil
+	}
+	u, err := url.Parse(base)
+	if err != nil {
+		return "", fmt.Errorf("parse server URL %q: %w", base, err)
+	}
+	host := u.Hostname()
+	if serverHost != "" {
+		host = serverHost
+	}
+	port := u.Port()
+	if serverPort != 0 {
+		port = strconv.Itoa(serverPort)
+	}
+	if port != "" {
+		u.Host = net.JoinHostPort(host, port)
+	} else {
+		u.Host = host
+	}
+	return u.String(), nil
+}
+
+// serverHostPortURL builds a ws(s):// URL from a host and optional port,
+// mirroring PHP's default of port 443 (→ wss, the secured public edge).
+func serverHostPortURL(host string, port int) string {
+	if port == 0 {
+		port = 443
+	}
+	scheme := "ws"
+	if port == 443 {
+		scheme = "wss"
+	}
+	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// detectViteHotFile returns the Laravel/Vite public/hot path to watch for a
+// dev server, or "" when none can be located. It uses the project directory
+// already resolved from the shared host (Butler/Herd/Valet), then falls back to
+// a public/ directory in the current working directory. runViteManager
+// tolerates the file not existing yet, so we only need a plausible project
+// root — the hot file appearing is what starts the tunnel.
+func detectViteHotFile(site devenv.Site, siteOK bool) string {
+	if siteOK && site.Path != "" {
+		return filepath.Join(site.Path, "public", "hot")
+	}
+	cwd, err := os.Getwd()
+	if err != nil {
+		return ""
+	}
+	if fi, err := os.Stat(filepath.Join(cwd, "public")); err != nil || !fi.IsDir() {
+		return ""
+	}
+	return filepath.Join(cwd, "public", "hot")
+}
+
+// resolveMagicAuthSecret returns the HMAC key used to sign magic-auth cookies.
+// It is derived deterministically from the auth token so cookies survive a
+// client restart without persisting extra state. With no token to derive from
+// it falls back to an ephemeral random secret (cookies won't outlive the run).
+func resolveMagicAuthSecret(cfg config.Config) (string, error) {
+	if cfg.AuthToken != "" {
+		sum := sha256.Sum256([]byte("expose-magic-auth-secret:" + cfg.AuthToken))
+		return hex.EncodeToString(sum[:]), nil
+	}
+	buf := make([]byte, 32)
+	if _, err := rand.Read(buf); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(buf), nil
 }
 
 type devNull struct{}
