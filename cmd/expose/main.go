@@ -145,8 +145,10 @@ func runShare(args []string) error {
 		qrCode        = fs.Bool("qr-code", false, "alias of -qr")
 		noViteDetect  = fs.Bool("no-vite-detection", false, "disable automatic Vite dev-server detection (public/hot in the current directory)")
 		rewrites      stringSlice
+		corsOrigins   stringSlice
 	)
 	fs.Var(&rewrites, "rewrite", "literal from=to replacement applied to rewritten text bodies (repeatable; implies -rewrite-assets)")
+	fs.Var(&corsOrigins, "cors-origin", "allow CORS from this origin, reflecting it with Vary: Origin (repeatable, comma-separated; * matches any origin; takes precedence over -prevent-cors)")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: expose share [flags] <local-host>\n\nflags:\n")
 		fs.PrintDefaults()
@@ -324,6 +326,7 @@ func runShare(args []string) error {
 		ServerHost:        resolvedDomain,
 		PublicScheme:      publicSchemeFor(serverURL),
 		PreventCORS:       *preventCORS,
+		CORSOrigins:       splitCommaList(corsOrigins),
 		BasicAuth:         *basicAuth,
 		MagicAuth:         magicAuthEnabled,
 		MagicAuthPatterns: magicAuthPatterns,
@@ -502,6 +505,20 @@ type stringSlice []string
 
 func (s *stringSlice) String() string     { return strings.Join(*s, ",") }
 func (s *stringSlice) Set(v string) error { *s = append(*s, v); return nil }
+
+// splitCommaList flattens a repeatable flag whose values may themselves be
+// comma-separated (e.g. -cors-origin a,b -cors-origin c) into a trimmed list.
+func splitCommaList(vals []string) []string {
+	var out []string
+	for _, v := range vals {
+		for _, part := range strings.Split(v, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
 
 // schemeOf returns the lowercase URL scheme prefixing s ("http" or "https"),
 // or "" when s carries no scheme.

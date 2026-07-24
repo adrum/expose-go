@@ -141,6 +141,22 @@ func TestResolveViteHotPath(t *testing.T) {
 	}
 }
 
+func TestSplitCommaList(t *testing.T) {
+	got := splitCommaList([]string{"a, b", "c", " ,d ,"})
+	want := []string{"a", "b", "c", "d"}
+	if len(got) != len(want) {
+		t.Fatalf("splitCommaList = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("splitCommaList[%d] = %q, want %q", i, got[i], want[i])
+		}
+	}
+	if splitCommaList(nil) != nil {
+		t.Fatal("splitCommaList(nil) should be nil")
+	}
+}
+
 func TestSchemeOf(t *testing.T) {
 	cases := map[string]string{
 		"site.test":         "",

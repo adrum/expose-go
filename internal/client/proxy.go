@@ -588,17 +588,48 @@ func isWebSocketUpgrade(r *http.Request) bool {
 
 // rewriteResponseHeaders applies the docs/protocol.md §7.5 rewrites:
 // Location URLs pointing at the local upstream are rewritten to the
-// public tunnel URL, and Access-Control-Allow-Origin is set to "*" if
-// the session has PreventCORS enabled.
+// public tunnel URL, and CORS headers are injected per the session's
+// PreventCORS / CORSOrigins settings.
 func (s *Session) rewriteResponseHeaders(resp *http.Response) {
 	if loc := resp.Header.Get("Location"); loc != "" {
 		if rewritten := s.rewriteLocation(loc); rewritten != "" {
 			resp.Header.Set("Location", rewritten)
 		}
 	}
+	s.applyCORS(resp)
+}
+
+// applyCORS injects Access-Control-Allow-Origin. A configured CORSOrigins
+// allow-list takes precedence: when the request's Origin is allowed, that exact
+// Origin is reflected (with Vary: Origin) so credentialed requests work — the
+// "*" wildcard is rejected by browsers when credentials are used. With no
+// allow-list, PreventCORS falls back to the blanket "*".
+func (s *Session) applyCORS(resp *http.Response) {
+	if len(s.opts.CORSOrigins) > 0 {
+		origin := ""
+		if resp.Request != nil {
+			origin = resp.Request.Header.Get("Origin")
+		}
+		if origin != "" && originAllowed(origin, s.opts.CORSOrigins) {
+			resp.Header.Set("Access-Control-Allow-Origin", origin)
+			resp.Header.Add("Vary", "Origin")
+		}
+		return
+	}
 	if s.opts.PreventCORS {
 		resp.Header.Set("Access-Control-Allow-Origin", "*")
 	}
+}
+
+// originAllowed reports whether origin is in the allow-list. A "*" entry
+// matches any origin; other entries match case-insensitively.
+func originAllowed(origin string, allowed []string) bool {
+	for _, a := range allowed {
+		if a == "*" || strings.EqualFold(a, origin) {
+			return true
+		}
+	}
+	return false
 }
 
 // rewriteLocation rewrites a Location header value pointing at the local

@@ -82,6 +82,13 @@ type Options struct {
 	// Access-Control-Allow-Origin: * on every non-upgrade upstream response.
 	PreventCORS bool
 
+	// CORSOrigins is an allow-list of origins for scoped CORS. When non-empty
+	// and a request's Origin matches (case-insensitive, or "*" to match any),
+	// the client reflects that Origin in Access-Control-Allow-Origin and adds
+	// Vary: Origin — the form required for credentialed requests, which reject
+	// the "*" wildcard. Takes precedence over PreventCORS.
+	CORSOrigins []string
+
 	// RewriteBody, when true, rewrites text responses (HTML/CSS/JS/JSON) so a
 	// local app's absolute URLs resolve over the tunnel: the upstream host is
 	// swapped for the public tunnel host automatically, plus any explicit

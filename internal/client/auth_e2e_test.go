@@ -50,6 +50,48 @@ func tunnelTo(t *testing.T, upstreamHandler http.Handler, opts client.Options) (
 	return srv.URL, &hc
 }
 
+// TestEndToEndCORSOrigin exercises -cors-origin through the tunnel: an allowed
+// Origin is reflected in Access-Control-Allow-Origin with Vary: Origin, while a
+// disallowed Origin gets no CORS header.
+func TestEndToEndCORSOrigin(t *testing.T) {
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprint(w, "ok")
+	})
+	publicURL, hc := tunnelTo(t, handler, client.Options{
+		Subdomain:   "cors2",
+		CORSOrigins: []string{"https://app.example.com"},
+	})
+
+	// Allowed origin → reflected.
+	req, _ := http.NewRequest("GET", publicURL+"/", nil)
+	req.Host = "cors2.example.com"
+	req.Header.Set("Origin", "https://app.example.com")
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://app.example.com" {
+		t.Fatalf("ACAO = %q, want reflected origin", got)
+	}
+	if got := resp.Header.Get("Vary"); got != "Origin" {
+		t.Fatalf("Vary = %q, want Origin", got)
+	}
+	resp.Body.Close()
+
+	// Disallowed origin → no CORS header.
+	req2, _ := http.NewRequest("GET", publicURL+"/", nil)
+	req2.Host = "cors2.example.com"
+	req2.Header.Set("Origin", "https://evil.example.com")
+	resp2, err := hc.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp2.Body.Close()
+	if got := resp2.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("ACAO = %q, want empty for a disallowed origin", got)
+	}
+}
+
 // TestEndToEndBasicAuth exercises the --basic-auth gate through the tunnel:
 // requests without valid credentials are challenged by the client before the
 // upstream is ever contacted; a correct Authorization header passes through.
