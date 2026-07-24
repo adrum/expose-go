@@ -164,14 +164,7 @@ func runShare(args []string) error {
 	rawHost := fs.Arg(0)
 	site, siteOK := devenv.DetectSite(rawHost)
 
-	// Origin scheme: an explicit http:// / https:// in the argument wins;
-	// otherwise a dev environment that serves the site over HTTPS (e.g. a
-	// secured Butler/Herd/Valet site) makes us forward over TLS so the site
-	// never issues its http→https redirect.
-	upstreamHTTPS := schemeOf(rawHost) == "https"
-	if schemeOf(rawHost) == "" && siteOK && site.Secure {
-		upstreamHTTPS = true
-	}
+	upstreamHTTPS := resolveUpstreamHTTPS(rawHost, site, siteOK)
 	upstream := normalizeUpstream(rawHost, upstreamHTTPS)
 
 	set := map[string]bool{}
@@ -341,14 +334,11 @@ func runShare(args []string) error {
 	// reconnecting the main tunnel (its URL stays stable). The hot-file path is
 	// taken from -vite-hot, or auto-detected from the current directory unless
 	// -no-vite-detection is set (mirroring the PHP client's auto detection).
-	viteHotPath := *viteHot
-	if viteHotPath == "" && !*noViteDetect {
-		if p := detectViteHotFile(site, siteOK); p != "" {
-			viteHotPath = p
-			logger.Printf("vite: watching %s for a dev server (disable with -no-vite-detection)", p)
-		}
-	}
+	viteHotPath := resolveViteHotPath(*viteHot, *noViteDetect, site, siteOK)
 	if viteHotPath != "" {
+		if *viteHot == "" {
+			logger.Printf("vite: watching %s for a dev server (disable with -no-vite-detection)", viteHotPath)
+		}
 		base.RewriteBody = true
 		rw := client.NewViteRewrite()
 		base.ViteRewrite = rw
@@ -612,6 +602,37 @@ func serverHostPortURL(host string, port int) string {
 		scheme = "wss"
 	}
 	return scheme + "://" + net.JoinHostPort(host, strconv.Itoa(port))
+}
+
+// resolveUpstreamHTTPS decides whether to forward to the origin over TLS. An
+// explicit scheme in the argument always wins — a pinned https://host or
+// http://host is honored verbatim, regardless of what the dev environment
+// reports — so callers (e.g. Butler) can force the origin scheme by flag.
+// Without a scheme, a dev environment that serves the site over HTTPS selects
+// TLS so the site never issues its http→https redirect.
+func resolveUpstreamHTTPS(rawHost string, site devenv.Site, siteOK bool) bool {
+	switch schemeOf(rawHost) {
+	case "https":
+		return true
+	case "http":
+		return false
+	default:
+		return siteOK && site.Secure
+	}
+}
+
+// resolveViteHotPath returns the Vite public/hot file to watch, or "" for none.
+// An explicit -vite-hot always wins — even alongside -no-vite-detection, which
+// governs only automatic detection. Butler passes both together and expects the
+// explicit path to drive the dev tunnel.
+func resolveViteHotPath(explicit string, noDetect bool, site devenv.Site, siteOK bool) string {
+	if explicit != "" {
+		return explicit
+	}
+	if noDetect {
+		return ""
+	}
+	return detectViteHotFile(site, siteOK)
 }
 
 // detectViteHotFile returns the Laravel/Vite public/hot path to watch for a

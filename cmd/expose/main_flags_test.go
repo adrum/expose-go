@@ -91,6 +91,56 @@ func TestDetectViteHotFileCwdFallback(t *testing.T) {
 	}
 }
 
+func TestResolveUpstreamHTTPS(t *testing.T) {
+	secure := devenv.Site{Path: "/p", Secure: true}
+	insecure := devenv.Site{Path: "/p", Secure: false}
+	tests := []struct {
+		name    string
+		rawHost string
+		site    devenv.Site
+		siteOK  bool
+		want    bool
+	}{
+		// Explicit scheme always wins, even against detection.
+		{"explicit https honored", "https://access.test", secure, true, true},
+		{"explicit https honored despite insecure detection", "https://access.test", insecure, true, true},
+		{"explicit http honored despite secure detection", "http://access.test", secure, true, false},
+		// No scheme falls back to dev-environment detection.
+		{"no scheme, secure site", "access.test", secure, true, true},
+		{"no scheme, insecure site", "access.test", insecure, true, false},
+		{"no scheme, no site", "access.test", devenv.Site{}, false, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := resolveUpstreamHTTPS(tc.rawHost, tc.site, tc.siteOK); got != tc.want {
+				t.Fatalf("resolveUpstreamHTTPS(%q) = %v, want %v", tc.rawHost, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestResolveViteHotPath(t *testing.T) {
+	site := devenv.Site{Path: "/proj/app"}
+	detected := filepath.Join("/proj/app", "public", "hot")
+
+	// Explicit -vite-hot always wins, even with -no-vite-detection (Butler
+	// passes both).
+	if got := resolveViteHotPath("/explicit/hot", true, site, true); got != "/explicit/hot" {
+		t.Fatalf("explicit path with -no-vite-detection = %q, want /explicit/hot", got)
+	}
+	if got := resolveViteHotPath("/explicit/hot", false, site, true); got != "/explicit/hot" {
+		t.Fatalf("explicit path = %q, want /explicit/hot", got)
+	}
+	// -no-vite-detection suppresses only auto-detection.
+	if got := resolveViteHotPath("", true, site, true); got != "" {
+		t.Fatalf("no-vite-detection should suppress auto-detection, got %q", got)
+	}
+	// No explicit path, detection on, site resolved → detected path.
+	if got := resolveViteHotPath("", false, site, true); got != detected {
+		t.Fatalf("auto-detected path = %q, want %q", got, detected)
+	}
+}
+
 func TestSchemeOf(t *testing.T) {
 	cases := map[string]string{
 		"site.test":         "",
