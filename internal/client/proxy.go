@@ -808,24 +808,47 @@ func (s *Session) rewriteURLs(text string) string {
 		}
 	}
 
-	// Vite dev-server tunnel: rewrite the upstream's host wherever it appears
-	// (not just in absolute URLs) so the HMR WebSocket target Vite baked into
-	// @vite/client points at the tunnel. detectTls encodes the host two ways —
-	// a contiguous directSocketHost ("host:5173/") and a bare __HMR_HOSTNAME__
-	// "host" with a separate numeric __HMR_PORT__ 5173 — so replace the full
-	// host:port first (drops the port → 443/wss default), then the dev port
-	// number, then the bare host.
+	// Vite dev-server tunnel: distinguish the Vite dev origin from the app
+	// origin, which share a hostname but differ by port (https://<site>.test:5173
+	// vs https://<site>.test). Vite-origin URLs and the HMR host go to this
+	// tunnel; app-origin URLs (e.g. https://<site>.test/login that Laravel
+	// Wayfinder bakes from APP_URL) go to the main app tunnel. Getting this
+	// wrong sends app navigation to the Vite tunnel, which 404s it.
 	if s.opts.ViteHostRewrite {
-		if pub := s.publicHost(); pub != "" {
-			up := s.opts.Upstream
-			text = strings.ReplaceAll(text, up, pub)
+		vitePub := s.publicHost()
+		up := s.opts.Upstream   // <site>.test:5173
+		devHost := hostOnly(up) // <site>.test
+		if vitePub != "" && devHost != "" {
+			// 1) Vite dev origin host:port → Vite tunnel host (assets, the
+			//    contiguous directSocketHost "host:5173/").
+			text = strings.ReplaceAll(text, up, vitePub)
+			// 2) The bare dev-port number (__HMR_PORT__ 5173) → 443/wss.
 			if _, port, err := net.SplitHostPort(up); err == nil && port != "" {
 				text = strings.ReplaceAll(text, port, "443")
 			}
-			if host := hostOnly(up); host != "" && !strings.EqualFold(host, pub) {
-				text = strings.ReplaceAll(text, host, pub)
+			if !strings.EqualFold(devHost, vitePub) {
+				// 3) Absolute app-origin URLs (scheme://<site>.test, no dev
+				//    port) → the main app tunnel. Falls back to the Vite host
+				//    only when the main host is unknown.
+				appHost := s.opts.MainHost
+				if appHost == "" {
+					appHost = vitePub
+				}
+				re := regexp.MustCompile(`(?i)(https?:)?//` + regexp.QuoteMeta(devHost) + `([/:?"'#\s\\]|$)`)
+				text = re.ReplaceAllStringFunc(text, func(m string) string {
+					sub := re.FindStringSubmatch(m)
+					delim := sub[2]
+					if sub[1] == "" { // scheme-relative //host
+						return "//" + appHost + delim
+					}
+					return sub[1] + "//" + appHost + delim
+				})
+				// 4) Any remaining bare host (the __HMR_HOSTNAME__ string, not
+				//    part of a URL) is the HMR target → Vite tunnel host.
+				text = strings.ReplaceAll(text, devHost, vitePub)
 			}
 		}
+		return text
 	}
 
 	// Swap the upstream host in any remaining absolute app URLs.

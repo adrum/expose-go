@@ -278,6 +278,7 @@ func runShare(args []string) error {
 	// reconnect — see runViteManager.
 	var appSubMu sync.Mutex
 	appSub := ""
+	mainHost := ""
 	setAppSub := func(s string) {
 		appSubMu.Lock()
 		appSub = s
@@ -288,10 +289,25 @@ func runShare(args []string) error {
 		defer appSubMu.Unlock()
 		return appSub
 	}
+	setMainHost := func(s string) {
+		appSubMu.Lock()
+		mainHost = s
+		appSubMu.Unlock()
+	}
+	getMainHost := func() string {
+		appSubMu.Lock()
+		defer appSubMu.Unlock()
+		return mainHost
+	}
 
 	showQR := *qr || *qrCode
 	announce := func(info protocol.Authenticated) {
 		setAppSub(info.Subdomain)
+		if info.ServerHost != "" {
+			setMainHost(info.Subdomain + "." + info.ServerHost)
+		} else {
+			setMainHost(info.Subdomain)
+		}
 		if *quiet {
 			return
 		}
@@ -351,7 +367,7 @@ func runShare(args []string) error {
 		base.RewriteBody = true
 		rw := client.NewViteRewrite()
 		base.ViteRewrite = rw
-		go runViteManager(ctx, viteHotPath, base, rw, logger, getAppSub)
+		go runViteManager(ctx, viteHotPath, base, rw, logger, getAppSub, getMainHost)
 	}
 
 	err = client.RunWithRetry(ctx, base, client.RetryOptions{}, announce)
@@ -786,7 +802,7 @@ func viteSubdomain(appSub string) string {
 
 // appSub returns the main tunnel's subdomain once it has authenticated, or ""
 // before that. The dev-server tunnel's name is derived from it.
-func runViteManager(ctx context.Context, hotPath string, base client.Options, rw *client.ViteRewrite, logger *log.Logger, appSub func() string) {
+func runViteManager(ctx context.Context, hotPath string, base client.Options, rw *client.ViteRewrite, logger *log.Logger, appSub func() string, mainHost func() string) {
 	var cancel context.CancelFunc
 	prev := "\x00" // sentinel so the first observation always acts
 	stop := func() {
@@ -854,6 +870,7 @@ func runViteManager(ctx context.Context, hotPath string, base client.Options, rw
 			vopts.PreventCORS = true     // its assets load cross-origin from the app tunnel
 			vopts.RewriteBody = true     // rewrite the HMR host Vite baked into @vite/client
 			vopts.ViteHostRewrite = true // ...replacing <site>.test[:5173] → this tunnel's host
+			vopts.MainHost = mainHost()  // app-origin URLs (no dev port) → main tunnel, not this one
 			vopts.ViteRewrite = nil
 			hot := cur
 			go func() {

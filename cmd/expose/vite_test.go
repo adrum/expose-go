@@ -109,7 +109,7 @@ func startManager(t *testing.T, hot string, appSub string) context.CancelFunc {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		runViteManager(ctx, hot, client.Options{}, client.NewViteRewrite(), nil, func() string { return appSub })
+		runViteManager(ctx, hot, client.Options{}, client.NewViteRewrite(), nil, func() string { return appSub }, func() string { return "" })
 	}()
 	t.Cleanup(func() {
 		cancel()

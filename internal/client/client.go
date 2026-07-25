@@ -47,6 +47,14 @@ type Options struct {
 	// self-signed cert (e.g. a Vite dev server on https://<site>:5173).
 	UpstreamHTTPS bool
 
+	// MainHost is the main app tunnel's public host, set only on a Vite
+	// dev-server tunnel. Absolute URLs on the app origin (the upstream host
+	// without the dev-server port, e.g. https://<site>.test/login baked in by
+	// Laravel Wayfinder from APP_URL) are rewritten to this host so app
+	// navigation goes to the app tunnel, while Vite dev-origin URLs
+	// (https://<site>.test:5173/…) and the HMR host still go to this tunnel.
+	MainHost string
+
 	// ViteHostRewrite, when set, makes the body rewriter replace every
 	// mention of the upstream's host (and host:port) with the tunnel's
 	// public host — not just absolute URLs. A Vite dev server configured
