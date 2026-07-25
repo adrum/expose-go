@@ -333,7 +333,7 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 	// host (and any explicit Rewrites pairs) for the public tunnel URL so a
 	// local app's absolute asset URLs resolve over the tunnel. We must buffer
 	// the whole body to do this, then send it with a corrected Content-Length.
-	if s.opts.RewriteBody && isRewritableContentType(resp.Header.Get("Content-Type")) {
+	if s.opts.RewriteBody && isRewritableContentType(resp.Header.Get("Content-Type")) && !bodyless(parsed.Method, resp.StatusCode) {
 		body, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRewriteBody+1))
 		if rerr == nil && len(body) <= maxRewriteBody {
 			body = s.rewriteBody(body)
@@ -664,6 +664,18 @@ func (s *Session) publicHost() string {
 // stream through untouched (a built JS bundle over this is unusual; assets
 // referencing the local host are in the HTML head and small CSS/JS).
 const maxRewriteBody = 16 << 20 // 16 MiB
+
+// bodyless reports whether the response carries no body, so it must not be read
+// or have its Content-Length recomputed: a HEAD request, or a 1xx/204/304
+// status. Reading the (empty) body and setting Content-Length from it would
+// otherwise emit Content-Length: 0 while the header should reflect the
+// equivalent GET — which HTTP/2 clients reject as a protocol error.
+func bodyless(method string, status int) bool {
+	return method == http.MethodHead ||
+		status == http.StatusNoContent ||
+		status == http.StatusNotModified ||
+		(status >= 100 && status < 200)
+}
 
 // isRewritableContentType reports whether a Content-Type is text we should
 // scan for absolute local URLs.

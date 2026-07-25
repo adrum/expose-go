@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -48,6 +49,34 @@ func tunnelTo(t *testing.T, upstreamHandler http.Handler, opts client.Options) (
 	hc := *srv.Client()
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return srv.URL, &hc
+}
+
+// TestEndToEndHeadContentLength verifies that a HEAD request to a rewritable
+// (text) resource preserves the upstream Content-Length instead of clobbering
+// it to 0 — the bug that made HTTP/2 clients reject rewritten assets. The body
+// carries no rewritable URLs so the GET length equals the HEAD length.
+func TestEndToEndHeadContentLength(t *testing.T) {
+	const body = "<html><head></head><body>plain, no absolute urls</body></html>"
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)))
+		if r.Method == http.MethodHead {
+			return
+		}
+		io.WriteString(w, body)
+	})
+	publicURL, hc := tunnelTo(t, handler, client.Options{Subdomain: "head", RewriteBody: true})
+
+	req, _ := http.NewRequest("HEAD", publicURL+"/", nil)
+	req.Host = "head.example.com"
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if got := resp.Header.Get("Content-Length"); got != strconv.Itoa(len(body)) {
+		t.Fatalf("HEAD Content-Length = %q, want %d (must not be clobbered to 0)", got, len(body))
+	}
 }
 
 // TestEndToEndCORSOrigin exercises -cors-origin through the tunnel: an allowed
