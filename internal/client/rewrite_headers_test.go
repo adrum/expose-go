@@ -84,6 +84,44 @@ func TestRewriteHeadersDisabledWhenNoRewrite(t *testing.T) {
 	}
 }
 
+func TestStripHopByHopHeaders(t *testing.T) {
+	h := http.Header{}
+	h.Set("Connection", "keep-alive, X-Custom-Hop")
+	h.Set("Keep-Alive", "timeout=5")
+	h.Set("Transfer-Encoding", "chunked")
+	h.Set("Upgrade", "h2c")
+	h.Set("Proxy-Connection", "keep-alive")
+	h.Set("X-Custom-Hop", "named in Connection, must be dropped")
+	h.Set("Content-Type", "text/javascript")
+	h.Set("Content-Length", "123")
+
+	stripHopByHopHeaders(h)
+
+	for _, gone := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Upgrade", "Proxy-Connection", "X-Custom-Hop"} {
+		if h.Get(gone) != "" {
+			t.Errorf("%s should have been stripped, got %q", gone, h.Get(gone))
+		}
+	}
+	// End-to-end (not hop-by-hop) headers survive.
+	if h.Get("Content-Type") != "text/javascript" {
+		t.Error("Content-Type must be preserved")
+	}
+	if h.Get("Content-Length") != "123" {
+		t.Error("Content-Length must be preserved")
+	}
+}
+
+func TestRewriteResponseHeadersStripsConnection(t *testing.T) {
+	s := &Session{opts: Options{}}
+	resp := &http.Response{Header: make(http.Header)}
+	resp.Header.Set("Connection", "keep-alive")
+	resp.Header.Set("Content-Type", "text/javascript")
+	s.rewriteResponseHeaders(resp)
+	if resp.Header.Get("Connection") != "" {
+		t.Fatal("Connection header must be stripped for HTTP/2 safety")
+	}
+}
+
 func contains(s, sub string) bool {
 	for i := 0; i+len(sub) <= len(s); i++ {
 		if s[i:i+len(sub)] == sub {

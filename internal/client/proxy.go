@@ -616,6 +616,14 @@ func isWebSocketUpgrade(r *http.Request) bool {
 // public tunnel URL, and CORS headers are injected per the session's
 // PreventCORS / CORSOrigins settings.
 func (s *Session) rewriteResponseHeaders(resp *http.Response) {
+	// Strip hop-by-hop headers. The client emits the raw response the server
+	// relays verbatim to the public HTTP/2 edge, and HTTP/2 forbids
+	// connection-specific headers (Connection, Keep-Alive, Transfer-Encoding,
+	// Upgrade, …): a browser rejects a response carrying them with
+	// ERR_HTTP2_PROTOCOL_ERROR. The Vite dev server sends Connection:
+	// keep-alive, so without this every proxied asset is at risk.
+	stripHopByHopHeaders(resp.Header)
+
 	if loc := resp.Header.Get("Location"); loc != "" {
 		if rewritten := s.rewriteLocation(loc); rewritten != "" {
 			resp.Header.Set("Location", rewritten)
@@ -726,6 +734,32 @@ func bodyless(method string, status int) bool {
 		status == http.StatusNoContent ||
 		status == http.StatusNotModified ||
 		(status >= 100 && status < 200)
+}
+
+// hopByHopHeaders are the connection-specific response headers a proxy must not
+// forward (RFC 9110 §7.6.1). HTTP/2 additionally forbids them outright, so
+// leaking any into the response the server relays to the public edge triggers
+// ERR_HTTP2_PROTOCOL_ERROR in browsers.
+var hopByHopHeaders = []string{
+	"Connection", "Proxy-Connection", "Keep-Alive",
+	"Proxy-Authenticate", "Proxy-Authorization",
+	"Te", "Trailer", "Transfer-Encoding", "Upgrade",
+}
+
+// stripHopByHopHeaders removes the standard hop-by-hop headers plus any header
+// named in a Connection header (per RFC 9110, Connection lists further
+// connection-specific field names to drop).
+func stripHopByHopHeaders(h http.Header) {
+	for _, connVal := range h.Values("Connection") {
+		for _, name := range strings.Split(connVal, ",") {
+			if name = strings.TrimSpace(name); name != "" {
+				h.Del(name)
+			}
+		}
+	}
+	for _, name := range hopByHopHeaders {
+		h.Del(name)
+	}
 }
 
 // isRewritableContentType reports whether a Content-Type is text we should
