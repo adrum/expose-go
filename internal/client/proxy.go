@@ -596,6 +596,32 @@ func (s *Session) rewriteResponseHeaders(resp *http.Response) {
 			resp.Header.Set("Location", rewritten)
 		}
 	}
+	// URL-bearing headers carry absolute upstream/Vite-origin URLs too — most
+	// notably Link: rel=preload, which the browser fetches directly. Run them
+	// through the same URL rewrites as the body so a preload of the Vite dev
+	// origin (https://<site>.test:5173/…) is redirected to the Vite tunnel.
+	if s.opts.RewriteBody {
+		for _, h := range []string{"Link", "Content-Location", "Refresh"} {
+			vals := resp.Header.Values(h)
+			if len(vals) == 0 {
+				continue
+			}
+			changed := false
+			out := make([]string, len(vals))
+			for i, v := range vals {
+				out[i] = s.rewriteURLs(v)
+				if out[i] != v {
+					changed = true
+				}
+			}
+			if changed {
+				resp.Header.Del(h)
+				for _, v := range out {
+					resp.Header.Add(h, v)
+				}
+			}
+		}
+	}
 	s.applyCORS(resp)
 }
 
@@ -702,8 +728,15 @@ func isRewritableContentType(ct string) bool {
 // Vite URL first, the host-swap only touches the app's remaining (port-less)
 // absolute URLs.
 func (s *Session) rewriteBody(body []byte) []byte {
-	text := string(body)
+	return []byte(s.rewriteURLs(string(body)))
+}
 
+// rewriteURLs applies every configured URL replacement — explicit Rewrites, the
+// live Vite mapping, the Vite host rewrite, and the upstream-host swap — to
+// text. Shared by body rewriting and by URL-bearing response headers (Link,
+// Content-Location, Refresh) so a preload pointing at the Vite dev origin is
+// redirected to the Vite tunnel just like the same URL in the body.
+func (s *Session) rewriteURLs(text string) string {
 	for _, r := range s.opts.Rewrites {
 		if i := strings.IndexByte(r, '='); i > 0 {
 			text = strings.ReplaceAll(text, r[:i], r[i+1:])
@@ -756,7 +789,7 @@ func (s *Session) rewriteBody(body []byte) []byte {
 			return scheme + "://" + pub + delim
 		})
 	}
-	return []byte(text)
+	return text
 }
 
 // hostOnly returns the host part of a host:port (or the input unchanged).
