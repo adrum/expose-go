@@ -79,6 +79,39 @@ func TestEndToEndHeadContentLength(t *testing.T) {
 	}
 }
 
+// TestEndToEndLargeRewrittenBody verifies a rewritable body larger than a
+// single proxy frame is delivered complete with a matching Content-Length —
+// the framing bug that truncated big Vite deps and produced
+// ERR_HTTP2_PROTOCOL_ERROR. The body has no rewritable URLs, so its length is
+// unchanged and must survive the multi-frame send intact.
+func TestEndToEndLargeRewrittenBody(t *testing.T) {
+	const size = 300 * 1024 // several 64 KiB frames
+	body := strings.Repeat("x", size)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript")
+		io.WriteString(w, body)
+	})
+	publicURL, hc := tunnelTo(t, handler, client.Options{Subdomain: "large", RewriteBody: true})
+
+	req, _ := http.NewRequest("GET", publicURL+"/", nil)
+	req.Host = "large.example.com"
+	resp, err := hc.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if cl := resp.Header.Get("Content-Length"); cl != strconv.Itoa(size) {
+		t.Fatalf("Content-Length = %q, want %d", cl, size)
+	}
+	got, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != size {
+		t.Fatalf("delivered %d bytes, want %d (body truncated)", len(got), size)
+	}
+}
+
 // TestEndToEndCORSOrigin exercises -cors-origin through the tunnel: an allowed
 // Origin is reflected in Access-Control-Allow-Origin with Vary: Origin, while a
 // disallowed Origin gets no CORS header.

@@ -348,7 +348,12 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 			if err := proxy.SendBinary(ctx, hdr.Bytes()); err != nil {
 				return fmt.Errorf("send response headers: %w", err)
 			}
-			if err := proxy.SendBinary(ctx, body); err != nil {
+			// Send the body in bounded frames, not one giant message. A single
+			// multi-hundred-KB frame is delivered truncated by some hops between
+			// here and the browser, which then sees fewer bytes than
+			// Content-Length and fails with ERR_HTTP2_PROTOCOL_ERROR. The
+			// streaming path already chunks; match it here.
+			if err := sendInChunks(ctx, proxy, body); err != nil {
 				return err
 			}
 			if s.opts.Recorder != nil {
@@ -413,6 +418,26 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 	}
 }
 
+// proxyFrameSize bounds a single data frame sent over the proxy WS. A
+// fully-buffered body is split into frames of this size to mirror the streaming
+// path; one multi-hundred-KB message is not reliably delivered end-to-end.
+const proxyFrameSize = 64 * 1024
+
+// sendInChunks writes data over the proxy WS in proxyFrameSize frames.
+func sendInChunks(ctx context.Context, proxy *protocol.Conn, data []byte) error {
+	for len(data) > 0 {
+		n := len(data)
+		if n > proxyFrameSize {
+			n = proxyFrameSize
+		}
+		if err := proxy.SendBinary(ctx, data[:n]); err != nil {
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
 // deliverResponse serializes a fully-buffered synthetic response (from the
 // auth gate), sends it over the proxy WS with a correct Content-Length, and
 // records the exchange. Used when the client answers a request itself instead
@@ -435,7 +460,7 @@ func (s *Session) deliverResponse(ctx context.Context, proxy *protocol.Conn, par
 	if err := proxy.SendBinary(ctx, hdr.Bytes()); err != nil {
 		return fmt.Errorf("send response headers: %w", err)
 	}
-	if err := proxy.SendBinary(ctx, body); err != nil {
+	if err := sendInChunks(ctx, proxy, body); err != nil {
 		return err
 	}
 	if s.opts.Recorder != nil {
