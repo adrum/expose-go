@@ -139,15 +139,33 @@ func (s *Session) handleProxy(ctx context.Context, cp protocol.CreateProxy) erro
 		return fmt.Errorf("expected binary request frame, got %v", kind)
 	}
 
-	parsed, err := http.ReadRequest(bufio.NewReader(bytes.NewReader(headerBytes)))
+	// Keep the reader: whatever ReadRequest didn't consume is the START OF THE
+	// BODY, and it has to be prepended to the frames that follow.
+	//
+	// The two server implementations frame the request differently. The Go
+	// server sends headers alone and streams the body as later binary frames.
+	// The PHP server serializes the whole PSR-7 request — headers AND body —
+	// into the first frame (Message::toString in TunnelMessageController), then
+	// sends only what arrives on the socket afterwards, which for a
+	// Content-Length request is nothing. Discarding the remainder here meant
+	// every POST with a body hung against the PHP server: the upstream waited
+	// for Content-Length bytes that were already thrown away. GETs were fine,
+	// so tunnels looked healthy right up until a webhook.
+	//
+	// Draining is safe and cheap — the source is a bytes.Reader, so this never
+	// blocks — and it needs no protocol negotiation: against the Go server the
+	// remainder is empty and this is a no-op.
+	br := bufio.NewReader(bytes.NewReader(headerBytes))
+	parsed, err := http.ReadRequest(br)
 	if err != nil {
 		return s.writeErrorResponse(ctx, proxy, http.StatusBadGateway, "expose: parse request: "+err.Error())
 	}
+	inlineBody, _ := io.ReadAll(br)
 
 	if isWebSocketUpgrade(parsed) {
 		return s.handleUpgrade(ctx, proxy, headerBytes)
 	}
-	return s.handleHTTPRequest(ctx, proxy, parsed)
+	return s.handleHTTPRequest(ctx, proxy, parsed, inlineBody)
 }
 
 // handleUpgrade forwards a WebSocket upgrade end-to-end via raw bytes.
@@ -232,7 +250,7 @@ func (s *Session) handleUpgrade(ctx context.Context, proxy *protocol.Conn, heade
 // and response body into capped buffers and reports the captured exchange
 // on completion. Tees happen in the streaming pipeline so capture does not
 // buffer the entire body in memory beyond the cap.
-func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, parsed *http.Request) error {
+func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, parsed *http.Request, inlineBody []byte) error {
 	requestHeaderBytes := serializeRequestForCapture(parsed)
 	started := time.Now()
 
@@ -257,7 +275,14 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 			}
 		}
 	}()
-	setRequestBody(parsed, bodyR)
+	// Body bytes that rode along in the header frame come first, then the
+	// streamed frames. MultiReader keeps this a single source, so chunked
+	// decoding and the Content-Length limit still see one continuous body.
+	var bodySrc io.Reader = bodyR
+	if len(inlineBody) > 0 {
+		bodySrc = io.MultiReader(bytes.NewReader(inlineBody), bodyR)
+	}
+	setRequestBody(parsed, bodySrc)
 
 	// Tee the request body into a capped sink if we have a recorder.
 	var reqCap, respCap *cappedSink
