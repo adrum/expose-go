@@ -197,11 +197,11 @@ func TestNormalizeUpstream(t *testing.T) {
 }
 
 func TestResolveMagicAuthSecretIsDeterministicFromToken(t *testing.T) {
-	a, err := resolveMagicAuthSecret(config.Config{AuthToken: "tok-123"})
+	a, err := resolveMagicAuthSecret("tok-123")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := resolveMagicAuthSecret(config.Config{AuthToken: "tok-123"})
+	b, err := resolveMagicAuthSecret("tok-123")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -209,7 +209,7 @@ func TestResolveMagicAuthSecretIsDeterministicFromToken(t *testing.T) {
 		t.Fatalf("same token should yield the same non-empty secret: %q vs %q", a, b)
 	}
 
-	other, err := resolveMagicAuthSecret(config.Config{AuthToken: "different"})
+	other, err := resolveMagicAuthSecret("different")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -219,11 +219,11 @@ func TestResolveMagicAuthSecretIsDeterministicFromToken(t *testing.T) {
 }
 
 func TestResolveMagicAuthSecretRandomWithoutToken(t *testing.T) {
-	a, err := resolveMagicAuthSecret(config.Config{})
+	a, err := resolveMagicAuthSecret("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := resolveMagicAuthSecret(config.Config{})
+	b, err := resolveMagicAuthSecret("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -232,5 +232,55 @@ func TestResolveMagicAuthSecretRandomWithoutToken(t *testing.T) {
 	}
 	if a == b {
 		t.Fatal("ephemeral secrets should differ between runs")
+	}
+}
+
+func TestPerServerTokenAndDomain(t *testing.T) {
+	selfDom := "share.example.com"
+	topDom := "top.example.com"
+	cfg := config.Config{
+		DefaultServer: "cloud",
+		AuthToken:     "top-tok",
+		DefaultDomain: &topDom,
+		Servers: map[string]config.ServerSpec{
+			"cloud": {Host: "cloud.example", Port: 443},
+			"self":  {Host: "self.example", Port: 443, AuthToken: "self-tok", DefaultDomain: &selfDom},
+		},
+	}
+	tests := []struct {
+		name       string
+		serverFlag string
+		domainFlag string
+		wantToken  string
+		wantDomain string
+	}{
+		{"default server without overrides falls back to top-level", "", "", "top-tok", topDom},
+		{"named server uses its own token and domain", "self", "", "self-tok", selfDom},
+		{"explicit server without overrides drops top-level domain", "cloud", "", "top-tok", ""},
+		{"URL server is not a named server", "ws://self.example:443", "", "top-tok", ""},
+		{"-domain beats the server's domain", "self", "flag.example.com", "self-tok", "flag.example.com"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			spec, ok := selectedServer(tc.serverFlag, cfg)
+			if got := configAuthToken(cfg, spec, ok); got != tc.wantToken {
+				t.Fatalf("token = %q, want %q", got, tc.wantToken)
+			}
+			if got := resolveDomain(tc.domainFlag, tc.serverFlag != "", cfg, spec, ok); got != tc.wantDomain {
+				t.Fatalf("domain = %q, want %q", got, tc.wantDomain)
+			}
+		})
+	}
+}
+
+func TestDefaultServerOverrideApplies(t *testing.T) {
+	cfg := config.Config{
+		DefaultServer: "self",
+		AuthToken:     "top-tok",
+		Servers:       map[string]config.ServerSpec{"self": {Host: "self.example", Port: 443, AuthToken: "self-tok"}},
+	}
+	spec, ok := selectedServer("", cfg)
+	if got := configAuthToken(cfg, spec, ok); got != "self-tok" {
+		t.Fatalf("token = %q, want self-tok", got)
 	}
 }

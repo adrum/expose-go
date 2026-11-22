@@ -178,13 +178,22 @@ func runShare(args []string) error {
 		cfg = config.Default()
 	}
 
-	// Auth token precedence: -auth (PHP name) > -token > config.
+	// The configured server this share connects through, if any. Its
+	// per-server auth_token / default_domain override the top-level ones.
+	// -server-host without -server bypasses the servers map entirely.
+	spec, specOK := config.ServerSpec{}, false
+	if *serverHost == "" || set["server"] {
+		spec, specOK = selectedServer(*server, cfg)
+	}
+	cfgToken := configAuthToken(cfg, spec, specOK)
+
+	// Auth token precedence: -auth (PHP name) > -token > server > config.
 	resolvedToken := *auth
 	if resolvedToken == "" {
 		resolvedToken = *token
 	}
 	if resolvedToken == "" {
-		resolvedToken = cfg.AuthToken
+		resolvedToken = cfgToken
 	}
 	// Which expose-server to connect to. -server-host / -server-port override
 	// the host/port of the resolved -server URL, matching PHP's --server-host /
@@ -196,18 +205,11 @@ func runShare(args []string) error {
 
 	// Custom public domain (wire server_host). Matches the PHP client: default
 	// to the configured default_domain, drop it when an explicit -server is
-	// chosen, and let -domain override. Note -server-host is the connection
-	// host, NOT the public domain — use -domain for whitelabel.
-	resolvedDomain := ""
-	if cfg.DefaultDomain != nil {
-		resolvedDomain = *cfg.DefaultDomain
-	}
-	if set["server"] {
-		resolvedDomain = ""
-	}
-	if *domain != "" {
-		resolvedDomain = *domain
-	}
+	// chosen, and let -domain override. A selected server's own
+	// default_domain applies even with an explicit -server, since it belongs
+	// to that server. Note -server-host is the connection host, NOT the
+	// public domain — use -domain for whitelabel.
+	resolvedDomain := resolveDomain(*domain, set["server"], cfg, spec, specOK)
 
 	// Magic-auth email gate. The flag being present (even empty) turns it on;
 	// its value is a comma-separated allow-list of emails / @domains.
@@ -229,11 +231,11 @@ func runShare(args []string) error {
 
 	magicAuthSecret := ""
 	if magicAuthEnabled {
-		magicAuthSecret, err = resolveMagicAuthSecret(cfg)
+		magicAuthSecret, err = resolveMagicAuthSecret(cfgToken)
 		if err != nil {
 			logger.Printf("warning: magic-auth secret: %v", err)
 		}
-		if cfg.AuthToken == "" {
+		if cfgToken == "" {
 			logger.Printf("warning: magic-auth has no auth token to derive a stable secret from; login cookies will not survive a restart")
 		}
 	}
@@ -415,7 +417,8 @@ func runSharePort(args []string) error {
 	}
 	resolvedToken := *token
 	if resolvedToken == "" {
-		resolvedToken = cfg.AuthToken
+		spec, ok := selectedServer(*server, cfg)
+		resolvedToken = configAuthToken(cfg, spec, ok)
 	}
 	serverURL, err := resolveServer(*server, cfg)
 	if err != nil {
@@ -495,6 +498,48 @@ func resolveServer(flagVal string, cfg config.Config) (string, error) {
 		return serverSpecURL(spec), nil
 	}
 	return "", fmt.Errorf("server %q is neither a URL, host:port, nor a configured server name", flagVal)
+}
+
+// selectedServer returns the configured server that -server (or, when the
+// flag is empty, default_server) names. It reports false when the flag is a
+// URL or host:port, or names nothing in the servers map — the same cases
+// resolveServer treats as not-a-named-server.
+func selectedServer(flagVal string, cfg config.Config) (config.ServerSpec, bool) {
+	name := flagVal
+	if name == "" {
+		name = cfg.DefaultServer
+	} else if strings.Contains(flagVal, "://") {
+		return config.ServerSpec{}, false
+	} else if _, _, err := net.SplitHostPort(flagVal); err == nil {
+		return config.ServerSpec{}, false
+	}
+	spec, ok := cfg.Servers[name]
+	return spec, ok
+}
+
+// configAuthToken is the auth token the config supplies for a connection:
+// the selected server's own auth_token when set, else the top-level one.
+func configAuthToken(cfg config.Config, spec config.ServerSpec, specOK bool) string {
+	if specOK && spec.AuthToken != "" {
+		return spec.AuthToken
+	}
+	return cfg.AuthToken
+}
+
+// resolveDomain picks the public domain: -domain wins, then the selected
+// server's default_domain, then the top-level default_domain unless an
+// explicit -server was given.
+func resolveDomain(flagVal string, serverSet bool, cfg config.Config, spec config.ServerSpec, specOK bool) string {
+	if flagVal != "" {
+		return flagVal
+	}
+	if specOK && spec.DefaultDomain != nil {
+		return *spec.DefaultDomain
+	}
+	if cfg.DefaultDomain != nil && !serverSet {
+		return *cfg.DefaultDomain
+	}
+	return ""
 }
 
 // publicSchemeFor returns the scheme of public URLs implied by the server
@@ -698,9 +743,9 @@ func detectViteHotFile(site devenv.Site, siteOK bool) string {
 // It is derived deterministically from the auth token so cookies survive a
 // client restart without persisting extra state. With no token to derive from
 // it falls back to an ephemeral random secret (cookies won't outlive the run).
-func resolveMagicAuthSecret(cfg config.Config) (string, error) {
-	if cfg.AuthToken != "" {
-		sum := sha256.Sum256([]byte("expose-magic-auth-secret:" + cfg.AuthToken))
+func resolveMagicAuthSecret(authToken string) (string, error) {
+	if authToken != "" {
+		sum := sha256.Sum256([]byte("expose-magic-auth-secret:" + authToken))
 		return hex.EncodeToString(sum[:]), nil
 	}
 	buf := make([]byte, 32)
