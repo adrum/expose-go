@@ -45,6 +45,9 @@ func FormatFromPath(path string) Format {
 type Located struct {
 	Path   string
 	Format Format
+	// Shadowed is a legacy ~/.expose config that also exists but is ignored
+	// because a config in UserDir() won. Empty when there is none.
+	Shadowed string
 }
 
 // ErrNoConfig is returned by Locate when no config file exists in any of
@@ -55,7 +58,8 @@ var ErrNoConfig = errors.New("config: no file found")
 //
 //  1. $EXPOSE_CONFIG_FILE — explicit path; extension decides format.
 //  2. ./.expose.{yaml,yml,php} in the current working directory.
-//  3. ~/.expose/config.{yaml,yml,php} in the user home directory.
+//  3. config.{yaml,yml,php} in UserDir() (~/.config/expose by default).
+//  4. ~/.expose/config.{yaml,yml,php}, the legacy PHP-client location.
 //
 // YAML wins over PHP at the same directory level.
 func Locate() (Located, error) {
@@ -74,14 +78,53 @@ func Locate() (Located, error) {
 		return loc, nil
 	}
 
-	if home := homeDir(); home != "" {
-		dir := filepath.Join(home, ".expose")
+	legacy := LegacyDir()
+	if dir := UserDir(); dir != "" {
 		if loc, ok := probe(dir, "config"); ok {
+			if legacy != "" && legacy != dir {
+				if old, ok := probe(legacy, "config"); ok {
+					loc.Shadowed = old.Path
+				}
+			}
+			return loc, nil
+		}
+	}
+
+	if legacy != "" {
+		if loc, ok := probe(legacy, "config"); ok {
 			return loc, nil
 		}
 	}
 
 	return Located{}, ErrNoConfig
+}
+
+// UserDir is the default per-user config directory, where new configs are
+// created: $XDG_CONFIG_HOME/expose when set, otherwise %APPDATA%\expose on
+// Windows and ~/.config/expose elsewhere. Empty if no home can be found.
+func UserDir() string {
+	if x := os.Getenv("XDG_CONFIG_HOME"); x != "" && filepath.IsAbs(x) {
+		return filepath.Join(x, "expose")
+	}
+	if runtime.GOOS == "windows" {
+		if d, err := os.UserConfigDir(); err == nil && d != "" {
+			return filepath.Join(d, "expose")
+		}
+	}
+	if home := homeDir(); home != "" {
+		return filepath.Join(home, ".config", "expose")
+	}
+	return ""
+}
+
+// LegacyDir is ~/.expose, the PHP client's config directory. It is still
+// read (after UserDir) but no longer chosen for new configs. Empty if no
+// home can be found.
+func LegacyDir() string {
+	if home := homeDir(); home != "" {
+		return filepath.Join(home, ".expose")
+	}
+	return ""
 }
 
 // probe looks for `<base>.{yaml,yml,php}` in dir, first match wins.
