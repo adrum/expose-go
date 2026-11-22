@@ -58,6 +58,18 @@ func phpMapToConfig(raw map[string]any) (Config, error) {
 					check(err)
 					spec.Port = n
 				}
+				if t, ok := sm["auth_token"]; ok {
+					s, err := asString(t, "servers."+k+".auth_token")
+					check(err)
+					spec.AuthToken = s
+				}
+				if d, ok := sm["default_domain"]; ok && d != nil {
+					s, err := asString(d, "servers."+k+".default_domain")
+					check(err)
+					if err == nil {
+						spec.DefaultDomain = &s
+					}
+				}
 				cfg.Servers[k] = spec
 			}
 		}

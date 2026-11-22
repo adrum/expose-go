@@ -97,3 +97,38 @@ func TestYAMLMalformedReturnsError(t *testing.T) {
 		t.Fatal("expected parse error")
 	}
 }
+
+func TestYAMLPerServerOverridesRoundTrip(t *testing.T) {
+	src := []byte(`servers:
+  self:
+    host: tunnel.example.com
+    port: 443
+    auth_token: self-tok
+    default_domain: share.example.com
+  plain:
+    host: other.example
+    port: 8080
+`)
+	cfg, err := decodeYAML(src)
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := cfg.Servers["self"]
+	if self.AuthToken != "self-tok" || self.DefaultDomain == nil || *self.DefaultDomain != "share.example.com" {
+		t.Fatalf("self = %#v", self)
+	}
+	out, err := EncodeYAML(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Count(string(out), "auth_token:") != 2 {
+		t.Fatalf("plain server should not emit auth_token:\n%s", out)
+	}
+	back, err := decodeYAML(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(back.Servers, cfg.Servers) {
+		t.Fatalf("servers did not round-trip:\n got %#v\nwant %#v", back.Servers, cfg.Servers)
+	}
+}

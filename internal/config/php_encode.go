@@ -24,6 +24,12 @@ func EncodePHP(cfg Config) []byte {
 		fmt.Fprintf(&b, "%s%s'%s' => [\n", ind, ind, phpEscapeSingle(name))
 		fmt.Fprintf(&b, "%s%s%s'host' => '%s',\n", ind, ind, ind, phpEscapeSingle(s.Host))
 		fmt.Fprintf(&b, "%s%s%s'port' => %d,\n", ind, ind, ind, s.Port)
+		if s.AuthToken != "" {
+			fmt.Fprintf(&b, "%s%s%s'auth_token' => '%s',\n", ind, ind, ind, phpEscapeSingle(s.AuthToken))
+		}
+		if s.DefaultDomain != nil {
+			fmt.Fprintf(&b, "%s%s%s'default_domain' => '%s',\n", ind, ind, ind, phpEscapeSingle(*s.DefaultDomain))
+		}
 		fmt.Fprintf(&b, "%s%s],\n", ind, ind)
 	}
 	b.WriteString(ind + "],\n")

@@ -33,9 +33,16 @@ type Config struct {
 }
 
 // ServerSpec describes a single named expose-server.
+//
+// AuthToken and DefaultDomain are optional per-server overrides. When the
+// server is selected (via -server <name> or default_server) and a field is
+// set, it wins over the top-level auth_token / default_domain. Left empty,
+// the top-level values apply, so configs without them behave as before.
 type ServerSpec struct {
-	Host string `yaml:"host"`
-	Port int    `yaml:"port"`
+	Host          string  `yaml:"host"`
+	Port          int     `yaml:"port"`
+	AuthToken     string  `yaml:"auth_token,omitempty"`
+	DefaultDomain *string `yaml:"default_domain,omitempty"`
 }
 
 // DNSSetting is either a literal address (e.g. "127.0.0.1") or the sentinel

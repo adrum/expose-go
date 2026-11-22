@@ -162,3 +162,44 @@ func TestPhpEscapeSingle(t *testing.T) {
 		}
 	}
 }
+
+func TestPHPPerServerOverridesRoundTrip(t *testing.T) {
+	src := []byte(`<?php return [
+    'servers' => [
+        'self' => ['host' => 'tunnel.example.com', 'port' => 443, 'auth_token' => 'self-tok', 'default_domain' => 'share.example.com'],
+        'plain' => ['host' => 'other.example', 'port' => 8080, 'default_domain' => null],
+    ],
+    'auth_token' => 'top-tok',
+];`)
+	cfg, err := decodePHP(src, "x.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	self := cfg.Servers["self"]
+	if self.AuthToken != "self-tok" || self.DefaultDomain == nil || *self.DefaultDomain != "share.example.com" {
+		t.Fatalf("self = %#v", self)
+	}
+	plain := cfg.Servers["plain"]
+	if plain.AuthToken != "" || plain.DefaultDomain != nil {
+		t.Fatalf("plain = %#v", plain)
+	}
+
+	out := EncodePHP(cfg)
+	if strings.Count(string(out), "'auth_token'") != 2 {
+		t.Fatalf("expected top-level + one per-server auth_token:\n%s", out)
+	}
+	back, err := decodePHP(out, "x.php")
+	if err != nil {
+		t.Fatalf("re-decode: %v\n%s", err, out)
+	}
+	if !reflect.DeepEqual(back.Servers, cfg.Servers) {
+		t.Fatalf("servers did not round-trip:\n got %#v\nwant %#v", back.Servers, cfg.Servers)
+	}
+}
+
+func TestPHPEncodeOmitsEmptyPerServerFields(t *testing.T) {
+	out := string(EncodePHP(Default()))
+	if strings.Count(out, "'auth_token'") != 1 || strings.Count(out, "'default_domain'") != 1 {
+		t.Fatalf("default config gained per-server keys:\n%s", out)
+	}
+}
