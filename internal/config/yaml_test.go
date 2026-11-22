@@ -132,3 +132,27 @@ func TestYAMLPerServerOverridesRoundTrip(t *testing.T) {
 		t.Fatalf("servers did not round-trip:\n got %#v\nwant %#v", back.Servers, cfg.Servers)
 	}
 }
+
+func TestYAMLServersReplaceDefaults(t *testing.T) {
+	cfg, err := decodeYAML([]byte("servers:\n  self:\n    host: self.example\n    port: 443\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Servers["main"]; ok || len(cfg.Servers) != 1 {
+		t.Fatalf("servers = %#v, want only self", cfg.Servers)
+	}
+	cfg, err = decodeYAML([]byte("servers: {}\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Servers) != 0 {
+		t.Fatalf("servers = %#v, want empty", cfg.Servers)
+	}
+	cfg, err = decodeYAML([]byte("auth_token: x\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := cfg.Servers["main"]; !ok {
+		t.Fatal("missing servers key should keep the default main server")
+	}
+}

@@ -9,8 +9,21 @@ import (
 
 // decodeYAML decodes a YAML config file, starting from compiled-in defaults
 // so that missing keys retain their default values.
+//
+// A servers key present in the file replaces the default servers map
+// instead of merging into it (yaml.v3 adds to a non-nil map), so servers
+// removed from the file — including the default "main" — stay removed.
 func decodeYAML(data []byte) (Config, error) {
 	cfg := Default()
+	var probe struct {
+		Servers *yaml.Node `yaml:"servers"`
+	}
+	if err := yaml.Unmarshal(data, &probe); err != nil {
+		return Config{}, fmt.Errorf("config: yaml parse: %w", err)
+	}
+	if probe.Servers != nil {
+		cfg.Servers = map[string]ServerSpec{}
+	}
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return Config{}, fmt.Errorf("config: yaml parse: %w", err)
 	}

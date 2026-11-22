@@ -6,7 +6,6 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
-	"slices"
 	"strings"
 	"testing"
 
@@ -296,9 +295,6 @@ func TestServersListJSON(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &got); err != nil {
 		t.Fatalf("unmarshal %q: %v", out, err)
 	}
-	// "main" lingers because the YAML decoder merges onto the default servers
-	// map; drop it so the assertion covers only what this test added.
-	got = slices.DeleteFunc(got, func(e serverListEntry) bool { return e.Name == "main" })
 	want := []serverListEntry{
 		{Name: "alt", Host: "alt.example", Port: 8080},
 		{Name: "self", Host: "self.example", Port: 443, Default: true, HasToken: true},
