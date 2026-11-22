@@ -213,3 +213,13 @@ func TestPHPEmptyServersArray(t *testing.T) {
 		t.Fatalf("servers = %#v, want empty", cfg.Servers)
 	}
 }
+
+func TestPHPEmptyTopLevelArray(t *testing.T) {
+	cfg, err := decodePHP([]byte(`<?php return [];`), "x.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(cfg, Default()) {
+		t.Fatalf("empty config should decode to defaults, got %#v", cfg)
+	}
+}

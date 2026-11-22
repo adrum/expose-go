@@ -16,8 +16,8 @@ func decodePHP(data []byte, path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	m, ok := raw.(map[string]any)
-	if !ok {
+	m, err := asMap(raw, "<top level>")
+	if err != nil {
 		return Config{}, fmt.Errorf("config: %s: expected top-level associative array, got %T", path, raw)
 	}
 	return phpMapToConfig(m)
