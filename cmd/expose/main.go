@@ -64,6 +64,9 @@ var Version = "dev"
 
 func main() {
 	if err := dispatch(os.Args[1:]); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return // a FlagSet already printed its usage
+		}
 		fmt.Fprintln(os.Stderr, "expose: "+err.Error())
 		os.Exit(1)
 	}
@@ -77,6 +80,11 @@ func main() {
 func dispatch(args []string) error {
 	if len(args) == 0 {
 		return runShare(args)
+	}
+	// Config subcommands answer -h/--help anywhere in their arguments
+	// instead of taking it as a value (and saving it).
+	if _, ok := commandHelp[args[0]]; ok && wantsHelp(args[1:]) {
+		return printCommandHelp(args[0])
 	}
 	switch args[0] {
 	case "share":
@@ -100,32 +108,14 @@ func dispatch(args []string) error {
 	case "version", "--version", "-version":
 		fmt.Println("expose", Version)
 		return nil
-	case "help", "--help", "-help", "-h":
-		printRootUsage()
+	case "help":
+		return runHelp(args[1:])
+	case "--help", "-help", "-h":
+		printRootUsage(os.Stdout)
 		return nil
 	default:
 		return runShare(args)
 	}
-}
-
-func printRootUsage() {
-	fmt.Fprintln(os.Stderr, `usage:
-  expose share [flags] <local-host>     open a tunnel (default when no subcommand matches)
-  expose share-port [flags] <local-port> expose a raw TCP port through the server's TCP range
-  expose token <new-token>              persist a new auth token
-  expose default-server [<name>]        set (or clear) the default server
-  expose default-domain [<domain>]      set (or clear) the default custom domain
-  expose dns [<address> | system]       set the DNS server for local hosts (no arg resets to 127.0.0.1)
-  expose servers add <name> <host> <port> [--token <token>] [--domain <domain>]
-  expose servers rm  <name>
-  expose servers list [--json]
-  expose servers token  <name> [<token>]   set (or clear) a server's own auth token
-  expose servers domain <name> [<domain>]  set (or clear) a server's own default domain
-  expose config [--json]                print the resolved config (--json: summary, tokens redacted)
-  expose config path                    print the config file in use (or where a new one would go)
-  expose migrate-config                 convert to YAML (alongside a PHP config, or from
-                                        ~/.expose into ~/.config/expose; originals kept)
-  expose version`)
 }
 
 func runShare(args []string) error {

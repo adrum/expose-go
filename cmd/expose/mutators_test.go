@@ -495,3 +495,40 @@ func TestConfigJSONRedactsTokens(t *testing.T) {
 		t.Fatalf("servers = %+v", got.Servers)
 	}
 }
+
+func TestHelpFlagNeverMutatesConfig(t *testing.T) {
+	path := withConfigFile(t)
+	cmds := [][]string{
+		{"dns", "--help"},
+		{"token", "-h"},
+		{"default-domain", "--help"},
+		{"default-server", "-help"},
+		{"servers", "token", "main", "--help"},
+		{"servers", "add", "x", "h", "443", "-h"},
+		{"migrate-config", "--help"},
+	}
+	for _, args := range cmds {
+		out := captureStdout(t, func() error { return dispatch(args) })
+		if !strings.Contains(out, "usage: expose "+args[0]) {
+			t.Errorf("%v: help not printed, got %q", args, out)
+		}
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("help wrote a config file (stat err = %v)", err)
+	}
+}
+
+func TestHelpCommand(t *testing.T) {
+	for cmd := range commandHelp {
+		out := captureStdout(t, func() error { return dispatch([]string{"help", cmd}) })
+		if !strings.HasPrefix(out, "usage: expose "+cmd) {
+			t.Errorf("help %s = %q", cmd, out)
+		}
+	}
+	if out := captureStdout(t, func() error { return dispatch([]string{"help"}) }); !strings.Contains(out, "expose servers list") {
+		t.Errorf("root help = %q", out)
+	}
+	if err := dispatch([]string{"help", "nope"}); err == nil {
+		t.Error("expected error for unknown help topic")
+	}
+}
