@@ -115,7 +115,7 @@ func printRootUsage() {
   expose default-domain [<domain>]      set (or clear) the default custom domain
   expose servers add <name> <host> <port> [--token <token>] [--domain <domain>]
   expose servers rm  <name>
-  expose servers list
+  expose servers list [--json]
   expose servers token  <name> [<token>]   set (or clear) a server's own auth token
   expose servers domain <name> [<domain>]  set (or clear) a server's own default domain
   expose config                         print the resolved config

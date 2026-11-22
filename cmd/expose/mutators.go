@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -282,10 +283,56 @@ func updateServer(name string, mutate func(*config.ServerSpec) string) error {
 	return nil
 }
 
-func runServersList(_ []string) error {
+// serverListEntry is one element of `expose servers list --json`. It never
+// carries the token itself, only whether the server has its own.
+type serverListEntry struct {
+	Name          string  `json:"name"`
+	Host          string  `json:"host"`
+	Port          int     `json:"port"`
+	Default       bool    `json:"default"`
+	HasToken      bool    `json:"has_token"`
+	DefaultDomain *string `json:"default_domain"`
+}
+
+// serverListEntries returns the configured servers sorted by name; an empty
+// (non-nil) slice when there are none, so it marshals as [].
+func serverListEntries(cfg config.Config) []serverListEntry {
+	entries := make([]serverListEntry, 0, len(cfg.Servers))
+	for _, name := range sortedKeys(cfg.Servers) {
+		s := cfg.Servers[name]
+		entries = append(entries, serverListEntry{
+			Name:          name,
+			Host:          s.Host,
+			Port:          s.Port,
+			Default:       name == cfg.DefaultServer,
+			HasToken:      s.AuthToken != "",
+			DefaultDomain: s.DefaultDomain,
+		})
+	}
+	return entries
+}
+
+func runServersList(args []string) error {
+	fs := flag.NewFlagSet("servers list", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "print servers as a JSON array")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 0 {
+		return errors.New("usage: expose servers list [--json]")
+	}
 	cfg, _, _, err := loadOrDefault()
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		out, err := json.Marshal(serverListEntries(cfg))
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+		return nil
 	}
 	if len(cfg.Servers) == 0 {
 		fmt.Println("(no servers configured)")

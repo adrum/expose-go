@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -200,6 +204,24 @@ func TestViteSubdomain(t *testing.T) {
 	}
 }
 
+func captureStdout(t *testing.T, fn func() error) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	orig := os.Stdout
+	os.Stdout = w
+	runErr := fn()
+	os.Stdout = orig
+	w.Close()
+	out, _ := io.ReadAll(r)
+	if runErr != nil {
+		t.Fatal(runErr)
+	}
+	return string(out)
+}
+
 func TestServersAddWithTokenAndDomainFlags(t *testing.T) {
 	path := withConfigFile(t)
 	if err := runServersAdd([]string{"self", "self.example", "443", "--token", "self-tok", "--domain", "share.example.com"}); err != nil {
@@ -249,3 +271,39 @@ func TestServersTokenAndDomainSetAndClear(t *testing.T) {
 	}
 }
 
+func TestServersListJSON(t *testing.T) {
+	if out, _ := json.Marshal(serverListEntries(config.Config{})); string(out) != "[]" {
+		t.Fatalf("empty list = %s, want []", out)
+	}
+	withConfigFile(t)
+	if err := runServersRm([]string{"main"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersAdd([]string{"self", "self.example", "443", "--token", "secret-tok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersAdd([]string{"alt", "alt.example", "8080"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDefaultServer([]string{"self"}); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() error { return runServersList([]string{"--json"}) })
+	if strings.Contains(out, "secret-tok") {
+		t.Fatalf("token leaked into list output: %s", out)
+	}
+	var got []serverListEntry
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("unmarshal %q: %v", out, err)
+	}
+	// "main" lingers because the YAML decoder merges onto the default servers
+	// map; drop it so the assertion covers only what this test added.
+	got = slices.DeleteFunc(got, func(e serverListEntry) bool { return e.Name == "main" })
+	want := []serverListEntry{
+		{Name: "alt", Host: "alt.example", Port: 8080},
+		{Name: "self", Host: "self.example", Port: 443, Default: true, HasToken: true},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("got %#v\nwant %#v", got, want)
+	}
+}
