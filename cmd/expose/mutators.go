@@ -423,13 +423,49 @@ func runConfigPath(args []string) error {
 	return nil
 }
 
+// configSummary is `expose config --json`: the settings the client uses at
+// runtime, with tokens reduced to has_token flags.
+type configSummary struct {
+	Path          string            `json:"path"`
+	Exists        bool              `json:"exists"`
+	ShadowedPath  string            `json:"shadowed_path,omitempty"`
+	HasToken      bool              `json:"has_token"`
+	DefaultServer string            `json:"default_server"`
+	DefaultDomain *string           `json:"default_domain"`
+	DNS           string            `json:"dns"`
+	Servers       []serverListEntry `json:"servers"`
+}
+
 func runConfigShow(args []string) error {
-	if len(args) != 0 {
-		return errors.New("usage: expose config [path]")
+	fs := flag.NewFlagSet("config", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	asJSON := fs.Bool("json", false, "print a JSON summary of runtime settings (tokens redacted)")
+	if err := fs.Parse(args); err != nil {
+		return err
 	}
-	cfg, loc, _, err := loadOrDefault()
+	if fs.NArg() != 0 {
+		return errors.New("usage: expose config [path | --json]")
+	}
+	cfg, loc, path, err := loadOrDefault()
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		out, err := json.Marshal(configSummary{
+			Path:          path,
+			Exists:        loc.Path != "",
+			ShadowedPath:  loc.Shadowed,
+			HasToken:      cfg.AuthToken != "",
+			DefaultServer: cfg.DefaultServer,
+			DefaultDomain: cfg.DefaultDomain,
+			DNS:           dnsString(cfg.DNS),
+			Servers:       serverListEntries(cfg),
+		})
+		if err != nil {
+			return err
+		}
+		fmt.Println(string(out))
+		return nil
 	}
 	src := loc.Path
 	if src == "" {

@@ -121,7 +121,7 @@ func printRootUsage() {
   expose servers list [--json]
   expose servers token  <name> [<token>]   set (or clear) a server's own auth token
   expose servers domain <name> [<domain>]  set (or clear) a server's own default domain
-  expose config                         print the resolved config
+  expose config [--json]                print the resolved config (--json: summary, tokens redacted)
   expose config path                    print the config file in use (or where a new one would go)
   expose migrate-config                 convert to YAML (alongside a PHP config, or from
                                         ~/.expose into ~/.config/expose; originals kept)

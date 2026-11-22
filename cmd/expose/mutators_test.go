@@ -458,3 +458,40 @@ func TestConfigPath(t *testing.T) {
 		t.Fatalf("legacy config: path = %q, want %q", got, legacy)
 	}
 }
+
+func TestConfigJSONRedactsTokens(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runToken([]string{"top-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersAdd([]string{"self", "self.example", "443", "--token", "srv-secret"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDNS([]string{"system"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runDefaultDomain([]string{"share.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	out := captureStdout(t, func() error { return runConfig([]string{"--json"}) })
+	if strings.Contains(out, "secret") {
+		t.Fatalf("token leaked: %s", out)
+	}
+	var got configSummary
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("unmarshal %q: %v", out, err)
+	}
+	if got.Path != path || !got.Exists || !got.HasToken || got.DNS != "system" ||
+		got.DefaultDomain == nil || *got.DefaultDomain != "share.example.com" || got.DefaultServer != "main" {
+		t.Fatalf("summary = %+v", got)
+	}
+	var self *serverListEntry
+	for i := range got.Servers {
+		if got.Servers[i].Name == "self" {
+			self = &got.Servers[i]
+		}
+	}
+	if self == nil || !self.HasToken {
+		t.Fatalf("servers = %+v", got.Servers)
+	}
+}
