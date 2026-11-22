@@ -377,9 +377,13 @@ func runConfigShow(_ []string) error {
 	return nil
 }
 
-// runMigrateConfig reads any-format config and writes a YAML sibling.
-// Existing PHP files are preserved on disk; YAML wins on next read per
-// docs/client-config.md §2.
+// runMigrateConfig converts the active config to YAML without touching the
+// original:
+//   - A config in the legacy ~/.expose directory (PHP or YAML) is written to
+//     config.UserDir()/config.yaml, which takes precedence from then on.
+//     Nothing else in ~/.expose (expose.db, plugins/) is read or moved.
+//   - Any other PHP config gets a YAML sibling, which wins at the same
+//     directory level per docs/client-config.md §2.
 func runMigrateConfig(args []string) error {
 	fs := flag.NewFlagSet("migrate-config", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
@@ -394,18 +398,37 @@ func runMigrateConfig(args []string) error {
 	if loc.Path == "" {
 		return errors.New("no config file found to migrate; nothing to do")
 	}
-	if loc.Format == config.FormatYAML {
+	yamlPath, fromLegacy := migrateTarget(loc)
+	if yamlPath == "" {
 		return errors.New("already YAML; nothing to migrate")
 	}
-	yamlPath := loc.Path[:len(loc.Path)-len(filepath.Ext(loc.Path))] + ".yaml"
 	if _, statErr := os.Stat(yamlPath); statErr == nil && !*force {
 		return fmt.Errorf("%s already exists; pass -force to overwrite", yamlPath)
 	}
 	if err := config.SaveFormat(yamlPath, cfg, config.FormatYAML); err != nil {
 		return err
 	}
+	if fromLegacy {
+		fmt.Printf("wrote %s (preserving %s and the rest of %s; the new file wins on next run)\n",
+			yamlPath, loc.Path, filepath.Dir(loc.Path))
+		return nil
+	}
 	fmt.Printf("wrote %s (preserving %s; YAML will win on next run)\n", yamlPath, loc.Path)
 	return nil
+}
+
+// migrateTarget picks where migrate-config writes. fromLegacy reports that
+// the source lives in ~/.expose and the target is the new config directory.
+// An empty path means there is nothing to do (already YAML outside ~/.expose).
+func migrateTarget(loc config.Located) (path string, fromLegacy bool) {
+	legacy, user := config.LegacyDir(), config.UserDir()
+	if legacy != "" && user != "" && legacy != user && filepath.Dir(loc.Path) == legacy {
+		return filepath.Join(user, "config.yaml"), true
+	}
+	if loc.Format == config.FormatYAML {
+		return "", false
+	}
+	return loc.Path[:len(loc.Path)-len(filepath.Ext(loc.Path))] + ".yaml", false
 }
 
 func sortedKeys[V any](m map[string]V) []string {

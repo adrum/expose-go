@@ -354,3 +354,61 @@ func TestEditsStayInLegacyConfig(t *testing.T) {
 	}
 }
 
+func TestMigrateConfigFromLegacyDir(t *testing.T) {
+	home := isolateHome(t)
+	legacyDir := filepath.Join(home, ".expose")
+	if err := os.MkdirAll(filepath.Join(legacyDir, "plugins"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Mirrors a real machine: PHP config, a YAML made by an older
+	// migrate-config, and PHP-client state that must be left alone.
+	files := map[string]string{
+		"config.php":  "<?php return ['auth_token' => 'php-tok'];",
+		"config.yaml": "auth_token: yaml-tok\n",
+		"expose.db":   "db",
+	}
+	for name, body := range files {
+		if err := os.WriteFile(filepath.Join(legacyDir, name), []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := runMigrateConfig(nil); err != nil {
+		t.Fatal(err)
+	}
+	newCfg := filepath.Join(home, ".config", "expose", "config.yaml")
+	if got := loadOrDie(t, newCfg).AuthToken; got != "yaml-tok" {
+		t.Fatalf("migrated token = %q, want yaml-tok (the YAML wins in ~/.expose)", got)
+	}
+	for name, body := range files {
+		b, err := os.ReadFile(filepath.Join(legacyDir, name))
+		if err != nil || string(b) != body {
+			t.Fatalf("%s changed or removed: %q, %v", name, b, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(legacyDir, "plugins")); err != nil {
+		t.Fatalf("plugins dir: %v", err)
+	}
+	// The new file now wins, and a second run has nothing to do.
+	loc, err := config.Locate()
+	if err != nil || loc.Path != newCfg {
+		t.Fatalf("Locate = %+v, %v; want %s", loc, err, newCfg)
+	}
+	if err := runMigrateConfig(nil); err == nil {
+		t.Fatal("expected already-YAML error on second run")
+	}
+}
+
+func TestMigrateConfigPHPSiblingOutsideLegacyDir(t *testing.T) {
+	isolateHome(t)
+	path := filepath.Join(t.TempDir(), "custom.php")
+	if err := os.WriteFile(path, []byte("<?php return ['auth_token' => 'x'];"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("EXPOSE_CONFIG_FILE", path)
+	if err := runMigrateConfig(nil); err != nil {
+		t.Fatal(err)
+	}
+	if loadOrDie(t, strings.TrimSuffix(path, ".php")+".yaml").AuthToken != "x" {
+		t.Fatal("sibling YAML not written")
+	}
+}
