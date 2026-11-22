@@ -203,3 +203,13 @@ func TestPHPEncodeOmitsEmptyPerServerFields(t *testing.T) {
 		t.Fatalf("default config gained per-server keys:\n%s", out)
 	}
 }
+
+func TestPHPEmptyServersArray(t *testing.T) {
+	cfg, err := decodePHP([]byte(`<?php return ['servers' => []];`), "x.php")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Servers) != 0 {
+		t.Fatalf("servers = %#v, want empty", cfg.Servers)
+	}
+}

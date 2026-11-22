@@ -214,6 +214,11 @@ func asInt(v any, key string) (int, error) {
 }
 
 func asMap(v any, key string) (map[string]any, error) {
+	// PHP has one array type: an empty `[]` parses as a list but is equally
+	// valid as an empty map.
+	if l, ok := v.([]any); ok && len(l) == 0 {
+		return map[string]any{}, nil
+	}
 	m, ok := v.(map[string]any)
 	if !ok {
 		return nil, fmt.Errorf("config: key %q must be map, got %T", key, v)
