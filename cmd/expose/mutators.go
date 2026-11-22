@@ -400,7 +400,33 @@ func runServersList(args []string) error {
 	return nil
 }
 
-func runConfigShow(_ []string) error {
+// runConfig dispatches `expose config`: no arguments prints the resolved
+// config as YAML; `path` prints the active config file.
+func runConfig(args []string) error {
+	if len(args) > 0 && args[0] == "path" {
+		return runConfigPath(args[1:])
+	}
+	return runConfigShow(args)
+}
+
+// runConfigPath prints the config file in use, or where one would be
+// created if none exists yet.
+func runConfigPath(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: expose config path")
+	}
+	_, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	fmt.Println(path)
+	return nil
+}
+
+func runConfigShow(args []string) error {
+	if len(args) != 0 {
+		return errors.New("usage: expose config [path]")
+	}
 	cfg, loc, _, err := loadOrDefault()
 	if err != nil {
 		return err

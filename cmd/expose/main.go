@@ -94,7 +94,7 @@ func dispatch(args []string) error {
 	case "dns":
 		return runDNS(args[1:])
 	case "config":
-		return runConfigShow(args[1:])
+		return runConfig(args[1:])
 	case "migrate-config":
 		return runMigrateConfig(args[1:])
 	case "version", "--version", "-version":
@@ -122,6 +122,7 @@ func printRootUsage() {
   expose servers token  <name> [<token>]   set (or clear) a server's own auth token
   expose servers domain <name> [<domain>]  set (or clear) a server's own default domain
   expose config                         print the resolved config
+  expose config path                    print the config file in use (or where a new one would go)
   expose migrate-config                 convert to YAML (alongside a PHP config, or from
                                         ~/.expose into ~/.config/expose; originals kept)
   expose version`)

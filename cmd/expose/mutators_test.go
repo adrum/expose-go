@@ -440,3 +440,21 @@ func TestDNSSetSystemAndReset(t *testing.T) {
 		t.Fatal("expected usage error")
 	}
 }
+
+func TestConfigPath(t *testing.T) {
+	home := isolateHome(t)
+	want := filepath.Join(home, ".config", "expose", "config.yaml")
+	if got := strings.TrimSpace(captureStdout(t, func() error { return runConfig([]string{"path"}) })); got != want {
+		t.Fatalf("no config: path = %q, want %q", got, want)
+	}
+	legacy := filepath.Join(home, ".expose", "config.php")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("<?php return [];"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.TrimSpace(captureStdout(t, func() error { return runConfig([]string{"path"}) })); got != legacy {
+		t.Fatalf("legacy config: path = %q, want %q", got, legacy)
+	}
+}
