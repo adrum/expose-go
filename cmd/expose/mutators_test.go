@@ -412,3 +412,31 @@ func TestMigrateConfigPHPSiblingOutsideLegacyDir(t *testing.T) {
 		t.Fatal("sibling YAML not written")
 	}
 }
+
+func TestDNSSetSystemAndReset(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runDNS([]string{"127.0.0.1:65053"}); err != nil {
+		t.Fatal(err)
+	}
+	if d := loadOrDie(t, path).DNS; d.UseSystem || d.Address != "127.0.0.1:65053" {
+		t.Fatalf("dns = %#v", d)
+	}
+	if err := runDNS([]string{"system"}); err != nil {
+		t.Fatal(err)
+	}
+	if d := loadOrDie(t, path).DNS; !d.UseSystem {
+		t.Fatalf("dns = %#v, want system", d)
+	}
+	if err := runDNS(nil); err != nil {
+		t.Fatal(err)
+	}
+	if d := loadOrDie(t, path).DNS; d != config.Default().DNS {
+		t.Fatalf("dns = %#v, want default", d)
+	}
+	if err := runDNS([]string{" "}); err == nil {
+		t.Fatal("expected error for blank address")
+	}
+	if err := runDNS([]string{"a", "b"}); err == nil {
+		t.Fatal("expected usage error")
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/adrum/expose-go/internal/config"
 )
@@ -129,6 +130,46 @@ func runDefaultDomain(args []string) error {
 	}
 	fmt.Printf("set default_domain=%s in %s\n", dom, path)
 	return nil
+}
+
+// runDNS sets the DNS server used to resolve the local host: an address
+// (host or host:port), "system" for the system resolver, or no argument to
+// reset to the default (127.0.0.1).
+func runDNS(args []string) error {
+	if len(args) > 1 {
+		return errors.New("usage: expose dns [<address> | system]")
+	}
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	var msg string
+	switch {
+	case len(args) == 0:
+		cfg.DNS = config.Default().DNS
+		msg = "reset dns to " + dnsString(cfg.DNS)
+	case args[0] == "system":
+		cfg.DNS = config.DNSSetting{UseSystem: true}
+		msg = "set dns to the system resolver"
+	case strings.TrimSpace(args[0]) == "":
+		return errors.New("dns address must not be empty; use `expose dns` to reset it")
+	default:
+		cfg.DNS = config.DNSSetting{Address: strings.TrimSpace(args[0])}
+		msg = "set dns=" + cfg.DNS.Address
+	}
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("%s in %s\n", msg, path)
+	return nil
+}
+
+// dnsString renders a DNSSetting as the CLI accepts it: "system" or the address.
+func dnsString(d config.DNSSetting) string {
+	if d.UseSystem {
+		return "system"
+	}
+	return d.Address
 }
 
 func runServers(args []string) error {

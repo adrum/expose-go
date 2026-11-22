@@ -3,7 +3,7 @@
 //
 // Usage:
 //
-//	expose <subcommand> [args]   # token, default-server, default-domain, servers, config, migrate-config, version
+//	expose <subcommand> [args]   # token, default-server, default-domain, dns, servers, config, migrate-config, version
 //	expose [flags] <local-host>  # implicit "share" — opens a tunnel
 //
 // See docs/protocol.md and docs/client-config.md for the wire and config contracts.
@@ -91,6 +91,8 @@ func dispatch(args []string) error {
 		return runDefaultDomain(args[1:])
 	case "servers":
 		return runServers(args[1:])
+	case "dns":
+		return runDNS(args[1:])
 	case "config":
 		return runConfigShow(args[1:])
 	case "migrate-config":
@@ -113,6 +115,7 @@ func printRootUsage() {
   expose token <new-token>              persist a new auth token
   expose default-server [<name>]        set (or clear) the default server
   expose default-domain [<domain>]      set (or clear) the default custom domain
+  expose dns [<address> | system]       set the DNS server for local hosts (no arg resets to 127.0.0.1)
   expose servers add <name> <host> <port> [--token <token>] [--domain <domain>]
   expose servers rm  <name>
   expose servers list [--json]
