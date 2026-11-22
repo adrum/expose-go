@@ -174,7 +174,7 @@ func runShare(args []string) error {
 	set := map[string]bool{}
 	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
 
-	cfg, loc, err := config.Load()
+	cfg, loc, err := loadConfig()
 	if err != nil {
 		warnAboutConfigLoad(loc, err)
 		cfg = config.Default()
@@ -412,7 +412,7 @@ func runSharePort(args []string) error {
 		return fmt.Errorf("local-port must be a TCP port number 1-65535, got %q", fs.Arg(0))
 	}
 
-	cfg, loc, err := config.Load()
+	cfg, loc, err := loadConfig()
 	if err != nil {
 		warnAboutConfigLoad(loc, err)
 		cfg = config.Default()

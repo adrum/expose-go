@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"runtime"
 	"sort"
 	"strconv"
 
@@ -18,9 +17,10 @@ import (
 // land at. Three cases:
 //   - A config file exists → load it; save back to the same path.
 //   - $EXPOSE_CONFIG_FILE points at a missing file → defaults; save there.
-//   - No file anywhere → defaults; save to ~/.expose/config.yaml.
+//   - No file anywhere → defaults; save to config.UserDir()/config.yaml
+//     (~/.config/expose/config.yaml by default).
 func loadOrDefault() (config.Config, config.Located, string, error) {
-	cfg, loc, err := config.Load()
+	cfg, loc, err := loadConfig()
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			if explicit := os.Getenv("EXPOSE_CONFIG_FILE"); explicit != "" {
@@ -36,11 +36,21 @@ func loadOrDefault() (config.Config, config.Located, string, error) {
 	if loc.Path != "" {
 		return cfg, loc, loc.Path, nil
 	}
-	home := homeDir()
-	if home == "" {
+	dir := config.UserDir()
+	if dir == "" {
 		return cfg, loc, "", errors.New("cannot determine home directory; set EXPOSE_CONFIG_FILE")
 	}
-	return cfg, loc, filepath.Join(home, ".expose", "config.yaml"), nil
+	return cfg, loc, filepath.Join(dir, "config.yaml"), nil
+}
+
+// loadConfig wraps config.Load, noting on stderr when a legacy ~/.expose
+// config is being ignored in favor of one in the newer config directory.
+func loadConfig() (config.Config, config.Located, error) {
+	cfg, loc, err := config.Load()
+	if loc.Shadowed != "" {
+		fmt.Fprintf(os.Stderr, "expose: note: using %s; ignoring %s\n", loc.Path, loc.Shadowed)
+	}
+	return cfg, loc, err
 }
 
 // saveTo persists cfg to the given path, honoring the path's extension to
@@ -428,14 +438,4 @@ func warnAboutConfigLoad(loc config.Located, err error) {
 		return
 	}
 	fmt.Fprintf(os.Stderr, "expose: warning: ignoring %s: %v\n", loc.Path, err)
-}
-
-func homeDir() string {
-	if h, err := os.UserHomeDir(); err == nil && h != "" {
-		return h
-	}
-	if runtime.GOOS == "windows" {
-		return os.Getenv("USERPROFILE")
-	}
-	return os.Getenv("HOME")
 }

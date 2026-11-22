@@ -303,3 +303,54 @@ func TestServersListJSON(t *testing.T) {
 		t.Fatalf("got %#v\nwant %#v", got, want)
 	}
 }
+
+// isolateHome clears EXPOSE_CONFIG_FILE/XDG_CONFIG_HOME, points HOME at a
+// fresh dir, and chdirs to an empty one so only test-written configs exist.
+func isolateHome(t *testing.T) string {
+	t.Helper()
+	t.Chdir(t.TempDir())
+	home := t.TempDir()
+	t.Setenv("EXPOSE_CONFIG_FILE", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", home)
+	return home
+}
+
+func TestNewConfigGoesToUserConfigDir(t *testing.T) {
+	home := isolateHome(t)
+	if err := runToken([]string{"tok"}); err != nil {
+		t.Fatal(err)
+	}
+	want := filepath.Join(home, ".config", "expose", "config.yaml")
+	if loadOrDie(t, want).AuthToken != "tok" {
+		t.Fatal("token not written to new config dir")
+	}
+	if _, err := os.Stat(filepath.Join(home, ".expose")); !os.IsNotExist(err) {
+		t.Fatalf("~/.expose should not be created, stat err = %v", err)
+	}
+}
+
+func TestEditsStayInLegacyConfig(t *testing.T) {
+	home := isolateHome(t)
+	legacy := filepath.Join(home, ".expose", "config.php")
+	if err := os.MkdirAll(filepath.Dir(legacy), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(legacy, []byte("<?php return ['auth_token' => 'old'];"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := runToken([]string{"new"}); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := config.LoadFile(legacy, config.FormatPHP)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.AuthToken != "new" {
+		t.Fatalf("legacy token = %q, want new", cfg.AuthToken)
+	}
+	if _, err := os.Stat(filepath.Join(home, ".config", "expose")); !os.IsNotExist(err) {
+		t.Fatalf("new config dir should not be created, stat err = %v", err)
+	}
+}
+
