@@ -113,9 +113,11 @@ func printRootUsage() {
   expose token <new-token>              persist a new auth token
   expose default-server [<name>]        set (or clear) the default server
   expose default-domain [<domain>]      set (or clear) the default custom domain
-  expose servers add <name> <host> <port>
+  expose servers add <name> <host> <port> [--token <token>] [--domain <domain>]
   expose servers rm  <name>
   expose servers list
+  expose servers token  <name> [<token>]   set (or clear) a server's own auth token
+  expose servers domain <name> [<domain>]  set (or clear) a server's own default domain
   expose config                         print the resolved config
   expose migrate-config                 convert a PHP config to YAML alongside it
   expose version`)

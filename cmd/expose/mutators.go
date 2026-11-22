@@ -122,7 +122,7 @@ func runDefaultDomain(args []string) error {
 
 func runServers(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: expose servers <add|rm|list> ...")
+		return errors.New("usage: expose servers <add|rm|list|token|domain> ...")
 	}
 	switch args[0] {
 	case "add":
@@ -131,16 +131,48 @@ func runServers(args []string) error {
 		return runServersRm(args[1:])
 	case "list", "ls":
 		return runServersList(args[1:])
+	case "token":
+		return runServersToken(args[1:])
+	case "domain":
+		return runServersDomain(args[1:])
 	default:
 		return fmt.Errorf("unknown `servers` subcommand %q", args[0])
 	}
 }
 
-func runServersAdd(args []string) error {
-	if len(args) != 3 {
-		return errors.New("usage: expose servers add <name> <host> <port>")
+// parseInterspersed parses fs from args, allowing flags before, between, or
+// after positionals (the stdlib stops at the first positional). It returns
+// the positionals in order.
+func parseInterspersed(fs *flag.FlagSet, args []string) ([]string, error) {
+	var pos []string
+	for {
+		if err := fs.Parse(args); err != nil {
+			return nil, err
+		}
+		if fs.NArg() == 0 {
+			return pos, nil
+		}
+		pos = append(pos, fs.Arg(0))
+		args = fs.Args()[1:]
 	}
-	name, host, portStr := args[0], args[1], args[2]
+}
+
+func runServersAdd(args []string) error {
+	const usage = "usage: expose servers add <name> <host> <port> [--token <token>] [--domain <domain>]"
+	fs := flag.NewFlagSet("servers add", flag.ContinueOnError)
+	fs.SetOutput(os.Stderr)
+	token := fs.String("token", "", "auth token used when this server is selected")
+	domain := fs.String("domain", "", "default domain used when this server is selected")
+	pos, err := parseInterspersed(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 3 {
+		return errors.New(usage)
+	}
+	set := map[string]bool{}
+	fs.Visit(func(f *flag.Flag) { set[f.Name] = true })
+	name, host, portStr := pos[0], pos[1], pos[2]
 	port, err := strconv.Atoi(portStr)
 	if err != nil || port <= 0 || port > 65535 {
 		return fmt.Errorf("port must be 1-65535, got %q", portStr)
@@ -152,7 +184,22 @@ func runServersAdd(args []string) error {
 	if cfg.Servers == nil {
 		cfg.Servers = map[string]config.ServerSpec{}
 	}
-	cfg.Servers[name] = config.ServerSpec{Host: host, Port: port}
+	// Re-adding an existing server updates host/port but keeps its token and
+	// domain unless new ones are given.
+	spec := cfg.Servers[name]
+	spec.Host, spec.Port = host, port
+	if set["token"] {
+		spec.AuthToken = *token
+	}
+	if set["domain"] {
+		if *domain == "" {
+			spec.DefaultDomain = nil
+		} else {
+			d := *domain
+			spec.DefaultDomain = &d
+		}
+	}
+	cfg.Servers[name] = spec
 	if err := saveTo(path, cfg); err != nil {
 		return err
 	}
@@ -181,6 +228,57 @@ func runServersRm(args []string) error {
 		return err
 	}
 	fmt.Printf("removed server %s from %s\n", name, path)
+	return nil
+}
+
+// runServersToken sets (or, with no token, clears) a server's own auth_token.
+func runServersToken(args []string) error {
+	if len(args) < 1 || len(args) > 2 {
+		return errors.New("usage: expose servers token <name> [<token>]")
+	}
+	return updateServer(args[0], func(spec *config.ServerSpec) string {
+		if len(args) == 1 {
+			spec.AuthToken = ""
+			return "cleared auth_token for server " + args[0]
+		}
+		spec.AuthToken = args[1]
+		return "set auth_token for server " + args[0]
+	})
+}
+
+// runServersDomain sets (or, with no domain, clears) a server's own
+// default_domain.
+func runServersDomain(args []string) error {
+	if len(args) < 1 || len(args) > 2 {
+		return errors.New("usage: expose servers domain <name> [<domain>]")
+	}
+	return updateServer(args[0], func(spec *config.ServerSpec) string {
+		if len(args) == 1 {
+			spec.DefaultDomain = nil
+			return "cleared default_domain for server " + args[0]
+		}
+		d := args[1]
+		spec.DefaultDomain = &d
+		return fmt.Sprintf("set default_domain=%s for server %s", d, args[0])
+	})
+}
+
+// updateServer applies mutate to an existing named server and saves.
+func updateServer(name string, mutate func(*config.ServerSpec) string) error {
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	spec, ok := cfg.Servers[name]
+	if !ok {
+		return fmt.Errorf("no server named %q; add it first with `expose servers add %s <host> <port>`", name, name)
+	}
+	msg := mutate(&spec)
+	cfg.Servers[name] = spec
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("%s in %s\n", msg, path)
 	return nil
 }
 

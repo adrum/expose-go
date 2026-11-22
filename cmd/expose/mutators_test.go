@@ -199,3 +199,53 @@ func TestViteSubdomain(t *testing.T) {
 		t.Errorf("viteSubdomain(\"\") = %q, want \"\"", got)
 	}
 }
+
+func TestServersAddWithTokenAndDomainFlags(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runServersAdd([]string{"self", "self.example", "443", "--token", "self-tok", "--domain", "share.example.com"}); err != nil {
+		t.Fatal(err)
+	}
+	s := loadOrDie(t, path).Servers["self"]
+	if s.AuthToken != "self-tok" || s.DefaultDomain == nil || *s.DefaultDomain != "share.example.com" {
+		t.Fatalf("self = %#v", s)
+	}
+	// Re-adding with a new port keeps the token and domain.
+	if err := runServersAdd([]string{"--token=", "self", "self.example", "8443"}); err != nil {
+		t.Fatal(err)
+	}
+	s = loadOrDie(t, path).Servers["self"]
+	if s.Port != 8443 || s.AuthToken != "" || s.DefaultDomain == nil {
+		t.Fatalf("after re-add = %#v", s)
+	}
+}
+
+func TestServersTokenAndDomainSetAndClear(t *testing.T) {
+	path := withConfigFile(t)
+	if err := runServersAdd([]string{"self", "self.example", "443"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersToken([]string{"self", "tok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersDomain([]string{"self", "d.example"}); err != nil {
+		t.Fatal(err)
+	}
+	s := loadOrDie(t, path).Servers["self"]
+	if s.AuthToken != "tok" || s.DefaultDomain == nil || *s.DefaultDomain != "d.example" {
+		t.Fatalf("self = %#v", s)
+	}
+	if err := runServersToken([]string{"self"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersDomain([]string{"self"}); err != nil {
+		t.Fatal(err)
+	}
+	s = loadOrDie(t, path).Servers["self"]
+	if s.AuthToken != "" || s.DefaultDomain != nil {
+		t.Fatalf("not cleared: %#v", s)
+	}
+	if err := runServersToken([]string{"nope", "tok"}); err == nil {
+		t.Fatal("expected error for unknown server")
+	}
+}
+
