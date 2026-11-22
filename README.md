@@ -24,7 +24,7 @@ an independent reimplementation, not affiliated with Beyond Code.
   `ngrok-go`.
 - **Compatible.** Talks to existing expose clients and existing
   expose-servers without modification. Your existing PHP `~/.expose/config.php`
-  still works.
+  still works; new configs go in `~/.config/expose/`.
 
 ## Install
 
