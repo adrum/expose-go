@@ -24,6 +24,37 @@
             },
         };
     </script>
+    <script>
+        // Copy buttons: any element with data-copy="<text>" copies that text
+        // on click. Delegated, so rows swapped in by htmx work too. Falls
+        // back to execCommand where the Clipboard API is unavailable (plain
+        // HTTP, older browsers).
+        document.addEventListener('click', async (e) => {
+            const btn = e.target.closest('[data-copy]');
+            if (!btn) return;
+            const text = btn.dataset.copy;
+            let ok = false;
+            try {
+                await navigator.clipboard.writeText(text);
+                ok = true;
+            } catch {
+                const ta = document.createElement('textarea');
+                ta.value = text;
+                ta.setAttribute('readonly', '');
+                ta.style.position = 'fixed';
+                ta.style.opacity = '0';
+                document.body.appendChild(ta);
+                ta.select();
+                ok = document.execCommand('copy');
+                ta.remove();
+            }
+            const label = btn.dataset.label || btn.textContent;
+            btn.dataset.label = label;
+            btn.textContent = ok ? 'Copied' : 'Copy failed';
+            clearTimeout(btn._copyTimer);
+            btn._copyTimer = setTimeout(() => { btn.textContent = label; }, 1500);
+        });
+    </script>
 </head>
 <body class="relative min-h-screen bg-white dark:bg-gray-800 text-gray-800 dark:text-gray-100">
     {{ template "nav" . }}

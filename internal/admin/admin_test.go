@@ -412,3 +412,22 @@ func TestSearchBoxReflectsQuery(t *testing.T) {
 		}
 	}
 }
+
+func TestTokenCopyButtons(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+	users := getBody(t, srv.URL+"/users", http.StatusOK)
+	if !strings.Contains(users, `data-copy="`) || !strings.Contains(users, "addEventListener('click'") {
+		t.Fatal("users table has no copy button or the copy handler is missing")
+	}
+	// The button carries the full token while the cell shows the short form.
+	i := strings.Index(users, `data-copy="`) + len(`data-copy="`)
+	full := users[i : i+strings.IndexByte(users[i:], '"')]
+	if strings.Contains(full, "…") || len(full) <= 12 {
+		t.Errorf("copy button holds %q, want the full token", full)
+	}
+	first, _ := postAndFollow(t, srv, "/users", url.Values{"name": {"bob"}}, "/users")
+	if strings.Count(first, `data-copy="`) < 2 {
+		t.Error("new-token banner has no copy button")
+	}
+}

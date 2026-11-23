@@ -40,7 +40,7 @@
                    class="text-primary hover:underline">{{ .Subdomain }}</a>
             </td>
             <td class="px-4 py-3 font-mono text-gray-600 dark:text-gray-300">{{ .Host }}</td>
-            <td class="px-4 py-3 font-mono text-xs text-gray-500">{{ .AuthTokenShort }}</td>
+            <td class="px-4 py-3 font-mono text-xs text-gray-500 whitespace-nowrap">{{ .AuthTokenShort }}{{ if .AuthToken }}<button type="button" data-copy="{{ .AuthToken }}" class="ml-2 rounded border border-gray-200 dark:border-gray-700 px-1.5 py-0.5 font-sans text-xs text-gray-600 dark:text-gray-300 hover:border-primary hover:text-primary" aria-label="Copy auth token" title="Copy full token">Copy</button>{{ end }}</td>
             <td class="px-4 py-3 text-gray-500 dark:text-gray-400">{{ .ConnectedAt.Format "Jan 2 15:04" }}</td>
             <td class="px-4 py-3 text-right">
                 <button hx-delete="/api/sites/{{ .ID }}"
