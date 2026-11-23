@@ -99,6 +99,12 @@ type ControlOptions struct {
 	Logger *slog.Logger
 }
 
+// lastSharedRecorder is implemented by user stores that track when a user
+// last shared (sqlstore.Store, matching the PHP server's last_shared_at).
+type lastSharedRecorder interface {
+	UpdateLastSharedAt(id int) error
+}
+
 // keepaliver is implemented by transports that support WebSocket keepalive
 // (wstransport.CoderConn). In-memory test transports don't.
 type keepaliver interface {
@@ -237,6 +243,13 @@ func runAuthenticatedSession(ctx context.Context, conn *protocol.Conn, env proto
 	}
 	if !user.CooldownEndsAt.IsZero() && time.Now().Before(user.CooldownEndsAt) {
 		return fail(ctx, conn, "connection_cooldown_active")
+	}
+	// Like the PHP server, record that a token-authenticated user is
+	// sharing once the token and cooldown checks pass.
+	if t, ok := opts.Users.(lastSharedRecorder); ok && opts.ValidateAuthTokens {
+		if err := t.UpdateLastSharedAt(user.ID); err != nil {
+			opts.log().Warn("control: update last_shared_at failed", "user_id", user.ID, "err", err)
+		}
 	}
 	if user.MaxConnections > 0 {
 		if opts.Registry.CountForUser(user.ID) >= user.MaxConnections {
