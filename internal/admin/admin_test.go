@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/adrum/expose-go/internal/admin"
+	"net/http/cookiejar"
 )
 
 func newTestServer(t *testing.T) *httptest.Server {
@@ -168,61 +169,6 @@ func TestUsersSearchFiltersAcrossNameAndToken(t *testing.T) {
 	}
 }
 
-func TestCreateUserPostRedirectsWithNewToken(t *testing.T) {
-	srv := newTestServer(t)
-	defer srv.Close()
-
-	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	form := url.Values{
-		"name":                   {"alice"},
-		"max_connections":        {"3"},
-		"can_specify_subdomains": {"on"},
-		"can_share_tcp_ports":    {"on"},
-	}
-	res, err := c.PostForm(srv.URL+"/users", form)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusSeeOther {
-		t.Fatalf("status = %d, want 303", res.StatusCode)
-	}
-	loc := res.Header.Get("Location")
-	if !strings.HasPrefix(loc, "/users?new_token=") {
-		t.Fatalf("Location = %q, want /users?new_token=…", loc)
-	}
-
-	// Follow the redirect; the new token flash should be present and the
-	// user should appear in the users list.
-	body := getBody(t, srv.URL+loc, http.StatusOK)
-	if !strings.Contains(body, "User created. Auth token") {
-		t.Errorf("flash banner missing in response")
-	}
-	if !strings.Contains(body, "alice") {
-		t.Errorf("new user not in /users list")
-	}
-}
-
-func TestCreateUserMissingNameRedirectsWithError(t *testing.T) {
-	srv := newTestServer(t)
-	defer srv.Close()
-
-	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := c.PostForm(srv.URL+"/users", url.Values{"name": {""}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	loc := res.Header.Get("Location")
-	if !strings.Contains(loc, "error=") {
-		t.Fatalf("expected error= in redirect, got %q", loc)
-	}
-	body := getBody(t, srv.URL+loc, http.StatusOK)
-	if !strings.Contains(body, "name is required") {
-		t.Errorf("error banner missing")
-	}
-}
-
 func TestEditUserPageRendersForm(t *testing.T) {
 	srv := newTestServer(t)
 	defer srv.Close()
@@ -281,42 +227,6 @@ func TestUpdateUserAppliesFlags(t *testing.T) {
 	}
 	if !strings.Contains(body, `name="can_share_tcp_ports" checked`) {
 		t.Errorf("can_share_tcp_ports flag not set")
-	}
-}
-
-func TestUpdateUserMissingNameRedirectsWithError(t *testing.T) {
-	srv := newTestServer(t)
-	defer srv.Close()
-	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := c.PostForm(srv.URL+"/users/1", url.Values{"name": {""}})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if !strings.Contains(res.Header.Get("Location"), "error=") {
-		t.Fatalf("expected error redirect, got %q", res.Header.Get("Location"))
-	}
-}
-
-func TestRegenerateUserTokenIssuesNewToken(t *testing.T) {
-	srv := newTestServer(t)
-	defer srv.Close()
-	c := &http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
-	res, err := c.PostForm(srv.URL+"/users/1/regenerate-token", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusSeeOther {
-		t.Fatalf("status = %d", res.StatusCode)
-	}
-	loc := res.Header.Get("Location")
-	if !strings.HasPrefix(loc, "/users/1/edit?new_token=") {
-		t.Fatalf("Location = %q", loc)
-	}
-	body := getBody(t, srv.URL+loc, http.StatusOK)
-	if !strings.Contains(body, "New auth token") {
-		t.Errorf("flash banner missing")
 	}
 }
 
@@ -391,4 +301,95 @@ func getBody(t *testing.T, url string, wantStatus int) string {
 		t.Fatalf("read body: %v", err)
 	}
 	return string(buf)
+}
+
+// flashClient returns a client that keeps cookies (the flash travels in
+// one) and does not follow redirects, so tests can inspect Location.
+func flashClient(t *testing.T) *http.Client {
+	t.Helper()
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &http.Client{Jar: jar, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// postAndFollow posts form to path, asserts a 303 to wantLoc with no
+// query string, then GETs that page twice with the same cookies and
+// returns both bodies: the flash must appear once, then be gone.
+func postAndFollow(t *testing.T, srv *httptest.Server, path string, form url.Values, wantLoc string) (first, second string) {
+	t.Helper()
+	c := flashClient(t)
+	res, err := c.PostForm(srv.URL+path, form)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusSeeOther {
+		t.Fatalf("status = %d, want 303", res.StatusCode)
+	}
+	if loc := res.Header.Get("Location"); loc != wantLoc {
+		t.Fatalf("Location = %q, want %q (no flash in the URL)", loc, wantLoc)
+	}
+	get := func() string {
+		res, err := c.Get(srv.URL + wantLoc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		b, _ := io.ReadAll(res.Body)
+		return string(b)
+	}
+	return get(), get()
+}
+
+func TestCreateUserShowsNewTokenOnce(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+	form := url.Values{
+		"name":                   {"alice"},
+		"max_connections":        {"3"},
+		"can_specify_subdomains": {"on"},
+		"can_share_tcp_ports":    {"on"},
+	}
+	first, second := postAndFollow(t, srv, "/users", form, "/users")
+	if !strings.Contains(first, "User created. Auth token") || !strings.Contains(first, "alice") {
+		t.Errorf("first load missing token banner or new user")
+	}
+	if strings.Contains(second, "User created. Auth token") {
+		t.Errorf("token banner shown again on reload")
+	}
+}
+
+func TestCreateUserMissingNameShowsErrorOnce(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+	first, second := postAndFollow(t, srv, "/users", url.Values{"name": {""}}, "/users")
+	if !strings.Contains(first, "name is required") {
+		t.Errorf("error banner missing")
+	}
+	if strings.Contains(second, "name is required") {
+		t.Errorf("error banner shown again on reload")
+	}
+}
+
+func TestUpdateUserMissingNameShowsError(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+	first, _ := postAndFollow(t, srv, "/users/1", url.Values{"name": {""}}, "/users/1/edit")
+	if !strings.Contains(first, "name is required") {
+		t.Errorf("error banner missing on edit page")
+	}
+}
+
+func TestRegenerateUserTokenIssuesNewToken(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+	first, second := postAndFollow(t, srv, "/users/1/regenerate-token", nil, "/users/1/edit")
+	if !strings.Contains(first, "New auth token") {
+		t.Errorf("flash banner missing")
+	}
+	if strings.Contains(second, "New auth token") {
+		t.Errorf("new token shown again on reload")
+	}
 }

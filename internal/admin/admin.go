@@ -16,7 +16,6 @@ import (
 	"html/template"
 	"io"
 	"net/http"
-	"net/url"
 	"strconv"
 	"strings"
 )
@@ -145,14 +144,15 @@ func (h *handler) usersIndex(w http.ResponseWriter, r *http.Request) {
 	if last < 1 {
 		last = 1
 	}
+	f := takeFlash(w, r)
 	h.render(w, "users", usersData{
 		baseData: h.base(r, "Users", "users"),
 		Users:    users,
 		Total:    total,
 		Page:     page,
 		LastPage: last,
-		NewToken: r.URL.Query().Get("new_token"),
-		ErrorMsg: r.URL.Query().Get("error"),
+		NewToken: f.NewToken,
+		ErrorMsg: f.Error,
 	})
 }
 
@@ -190,12 +190,12 @@ func (h *handler) settingsIndex(w http.ResponseWriter, r *http.Request) {
 
 func (h *handler) usersCreate(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, "/users?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		redirectWithFlash(w, r, "/users", flash{Error: err.Error()})
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" {
-		http.Redirect(w, r, "/users?error="+url.QueryEscape("name is required"), http.StatusSeeOther)
+		redirectWithFlash(w, r, "/users", flash{Error: "name is required"})
 		return
 	}
 	maxConns, _ := strconv.Atoi(r.FormValue("max_connections"))
@@ -210,10 +210,10 @@ func (h *handler) usersCreate(w http.ResponseWriter, r *http.Request) {
 		MaxConnections:       maxConns,
 	})
 	if err != nil {
-		http.Redirect(w, r, "/users?error="+url.QueryEscape(err.Error()), http.StatusSeeOther)
+		redirectWithFlash(w, r, "/users", flash{Error: err.Error()})
 		return
 	}
-	http.Redirect(w, r, "/users?new_token="+url.QueryEscape(user.AuthToken), http.StatusSeeOther)
+	redirectWithFlash(w, r, "/users", flash{NewToken: user.AuthToken})
 }
 
 type userEditData struct {
@@ -237,11 +237,12 @@ func (h *handler) usersEdit(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	f := takeFlash(w, r)
 	h.render(w, "user_edit", userEditData{
 		baseData: h.base(r, "Edit user · "+user.Name, "users"),
 		Edit:     user,
-		NewToken: r.URL.Query().Get("new_token"),
-		ErrorMsg: r.URL.Query().Get("error"),
+		NewToken: f.NewToken,
+		ErrorMsg: f.Error,
 	})
 }
 
@@ -252,12 +253,12 @@ func (h *handler) usersUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := r.ParseForm(); err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/users/%d/edit?error=%s", id, url.QueryEscape(err.Error())), http.StatusSeeOther)
+		redirectWithFlash(w, r, fmt.Sprintf("/users/%d/edit", id), flash{Error: err.Error()})
 		return
 	}
 	name := strings.TrimSpace(r.FormValue("name"))
 	if name == "" {
-		http.Redirect(w, r, fmt.Sprintf("/users/%d/edit?error=%s", id, url.QueryEscape("name is required")), http.StatusSeeOther)
+		redirectWithFlash(w, r, fmt.Sprintf("/users/%d/edit", id), flash{Error: "name is required"})
 		return
 	}
 	maxConns, _ := strconv.Atoi(r.FormValue("max_connections"))
@@ -272,7 +273,7 @@ func (h *handler) usersUpdate(w http.ResponseWriter, r *http.Request) {
 		MaxConnections:       maxConns,
 	})
 	if err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/users/%d/edit?error=%s", id, url.QueryEscape(err.Error())), http.StatusSeeOther)
+		redirectWithFlash(w, r, fmt.Sprintf("/users/%d/edit", id), flash{Error: err.Error()})
 		return
 	}
 	http.Redirect(w, r, "/users", http.StatusSeeOther)
@@ -286,10 +287,10 @@ func (h *handler) usersRegenerateToken(w http.ResponseWriter, r *http.Request) {
 	}
 	token, err := h.ds.RegenerateUserToken(id)
 	if err != nil {
-		http.Redirect(w, r, fmt.Sprintf("/users/%d/edit?error=%s", id, url.QueryEscape(err.Error())), http.StatusSeeOther)
+		redirectWithFlash(w, r, fmt.Sprintf("/users/%d/edit", id), flash{Error: err.Error()})
 		return
 	}
-	http.Redirect(w, r, fmt.Sprintf("/users/%d/edit?new_token=%s", id, url.QueryEscape(token)), http.StatusSeeOther)
+	redirectWithFlash(w, r, fmt.Sprintf("/users/%d/edit", id), flash{NewToken: token})
 }
 
 func (h *handler) apiDisconnectSite(w http.ResponseWriter, r *http.Request) {
