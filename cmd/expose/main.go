@@ -118,38 +118,93 @@ func dispatch(args []string) error {
 	}
 }
 
-func runShare(args []string) error {
+// shareFlags holds the parsed values of `expose share` flags.
+type shareFlags struct {
+	server        *string
+	token         *string
+	subdomain     *string
+	serverHost    *string
+	serverPort    *int
+	quiet         *bool
+	preventCORS   *bool
+	noInspector   *bool
+	inspectorPort *int
+	rewriteAssets *bool
+	viteHot       *string
+	auth          *string
+	basicAuth     *string
+	magicAuth     *string
+	dns           *string
+	domain        *string
+	qr            *bool
+	qrCode        *bool
+	noViteDetect  *bool
+	rewrites      *stringSlice
+	corsOrigins   *stringSlice
+}
+
+// newShareFlagSet defines the `expose share` flags. It is shared by runShare
+// and the help catalog, so documented flags always match the real ones.
+func newShareFlagSet() (*flag.FlagSet, *shareFlags) {
 	fs := flag.NewFlagSet("expose share", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var (
-		server        = fs.String("server", "", "expose-server URL (e.g. ws://localhost:8080) or named server from config")
-		token         = fs.String("token", "", "auth token (defaults to config)")
-		subdomain     = fs.String("subdomain", "", "requested subdomain")
-		serverHost    = fs.String("server-host", "", "host of the expose-server to connect to (overrides the -server host; matches PHP --server-host)")
-		serverPort    = fs.Int("server-port", 0, "port of the expose-server to connect to (defaults to 443; matches PHP --server-port)")
-		quiet         = fs.Bool("quiet", false, "suppress informational log output")
-		preventCORS   = fs.Bool("prevent-cors", false, "inject Access-Control-Allow-Origin: * on upstream responses")
-		noInspector   = fs.Bool("no-inspector", false, "disable the local inspector at 127.0.0.1:<inspector-port>")
-		inspectorPort = fs.Int("inspector-port", 4040, "preferred port for the local inspector (auto-increments if busy)")
-		rewriteAssets = fs.Bool("rewrite-assets", false, "rewrite absolute upstream-host URLs in text responses to the public tunnel URL")
-		viteHot       = fs.String("vite-hot", "", "path to a Laravel/Vite public/hot file; while it exists the dev server is tunnelled + its URL rewritten (implies -rewrite-assets)")
-		auth          = fs.String("auth", "", "auth token (alias of -token, matches the PHP client's --auth)")
-		basicAuth     = fs.String("basic-auth", "", "protect the public URL with HTTP Basic auth, given as user:password")
-		magicAuth     = fs.String("magic-auth", "", "protect the public URL with an email login gate; comma-separated allowed emails or @domains, empty for any valid email")
-		dns           = fs.String("dns", "", "resolve the local host through this DNS server, host or host:port (e.g. 127.0.0.1 for Herd/Valet, or 127.0.0.1:65053 for Butler's embedded resolver)")
-		domain        = fs.String("domain", "", "custom public domain / server_host for the tunnel (Pro whitelabel; matches PHP --domain)")
-		qr            = fs.Bool("qr", false, "print a QR code of the public URL")
-		qrCode        = fs.Bool("qr-code", false, "alias of -qr")
-		noViteDetect  = fs.Bool("no-vite-detection", false, "disable automatic Vite dev-server detection (public/hot in the current directory)")
-		rewrites      stringSlice
-		corsOrigins   stringSlice
-	)
-	fs.Var(&rewrites, "rewrite", "literal from=to replacement applied to rewritten text bodies (repeatable; implies -rewrite-assets)")
-	fs.Var(&corsOrigins, "cors-origin", "allow CORS from this origin, reflecting it with Vary: Origin (repeatable, comma-separated; * matches any origin; takes precedence over -prevent-cors)")
+	f := &shareFlags{
+		server:        fs.String("server", "", "expose-server URL (e.g. ws://localhost:8080) or named server from config"),
+		token:         fs.String("token", "", "auth token (defaults to config)"),
+		subdomain:     fs.String("subdomain", "", "requested subdomain"),
+		serverHost:    fs.String("server-host", "", "host of the expose-server to connect to (overrides the -server host; matches PHP --server-host)"),
+		serverPort:    fs.Int("server-port", 0, "port of the expose-server to connect to (defaults to 443; matches PHP --server-port)"),
+		quiet:         fs.Bool("quiet", false, "suppress informational log output"),
+		preventCORS:   fs.Bool("prevent-cors", false, "inject Access-Control-Allow-Origin: * on upstream responses"),
+		noInspector:   fs.Bool("no-inspector", false, "disable the local inspector at 127.0.0.1:<inspector-port>"),
+		inspectorPort: fs.Int("inspector-port", 4040, "preferred port for the local inspector (auto-increments if busy)"),
+		rewriteAssets: fs.Bool("rewrite-assets", false, "rewrite absolute upstream-host URLs in text responses to the public tunnel URL"),
+		viteHot:       fs.String("vite-hot", "", "path to a Laravel/Vite public/hot file; while it exists the dev server is tunnelled + its URL rewritten (implies -rewrite-assets)"),
+		auth:          fs.String("auth", "", "auth token (alias of -token, matches the PHP client's --auth)"),
+		basicAuth:     fs.String("basic-auth", "", "protect the public URL with HTTP Basic auth, given as user:password"),
+		magicAuth:     fs.String("magic-auth", "", "protect the public URL with an email login gate; comma-separated allowed emails or @domains, empty for any valid email"),
+		dns:           fs.String("dns", "", "resolve the local host through this DNS server, host or host:port (e.g. 127.0.0.1 for Herd/Valet, or 127.0.0.1:65053 for Butler's embedded resolver)"),
+		domain:        fs.String("domain", "", "custom public domain / server_host for the tunnel (Pro whitelabel; matches PHP --domain)"),
+		qr:            fs.Bool("qr", false, "print a QR code of the public URL"),
+		qrCode:        fs.Bool("qr-code", false, "alias of -qr"),
+		noViteDetect:  fs.Bool("no-vite-detection", false, "disable automatic Vite dev-server detection (public/hot in the current directory)"),
+		rewrites:      new(stringSlice),
+		corsOrigins:   new(stringSlice),
+	}
+	fs.Var(f.rewrites, "rewrite", "literal from=to replacement applied to rewritten text bodies (repeatable; implies -rewrite-assets)")
+	fs.Var(f.corsOrigins, "cors-origin", "allow CORS from this origin, reflecting it with Vary: Origin (repeatable, comma-separated; * matches any origin; takes precedence over -prevent-cors)")
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: expose share [flags] <local-host>\n\nflags:\n")
 		fs.PrintDefaults()
 	}
+	return fs, f
+}
+
+func runShare(args []string) error {
+	fs, f := newShareFlagSet()
+	var (
+		server        = f.server
+		token         = f.token
+		subdomain     = f.subdomain
+		serverHost    = f.serverHost
+		serverPort    = f.serverPort
+		quiet         = f.quiet
+		preventCORS   = f.preventCORS
+		noInspector   = f.noInspector
+		inspectorPort = f.inspectorPort
+		rewriteAssets = f.rewriteAssets
+		viteHot       = f.viteHot
+		auth          = f.auth
+		basicAuth     = f.basicAuth
+		magicAuth     = f.magicAuth
+		dns           = f.dns
+		domain        = f.domain
+		qr            = f.qr
+		qrCode        = f.qrCode
+		noViteDetect  = f.noViteDetect
+		rewrites      = f.rewrites
+		corsOrigins   = f.corsOrigins
+	)
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -341,14 +396,14 @@ func runShare(args []string) error {
 		ServerHost:        resolvedDomain,
 		PublicScheme:      publicSchemeFor(serverURL),
 		PreventCORS:       *preventCORS,
-		CORSOrigins:       splitCommaList(corsOrigins),
+		CORSOrigins:       splitCommaList(*corsOrigins),
 		BasicAuth:         *basicAuth,
 		MagicAuth:         magicAuthEnabled,
 		MagicAuthPatterns: magicAuthPatterns,
 		MagicAuthSecret:   magicAuthSecret,
 		DNSServer:         dnsServer,
-		RewriteBody:       *rewriteAssets || len(rewrites) > 0,
-		Rewrites:          rewrites,
+		RewriteBody:       *rewriteAssets || len(*rewrites) > 0,
+		Rewrites:          *rewrites,
 		Recorder:          recorder,
 		Logger:            logger,
 	}
@@ -383,18 +438,33 @@ func runShare(args []string) error {
 	return nil
 }
 
-func runSharePort(args []string) error {
+// sharePortFlags holds the parsed values of `expose share-port` flags.
+type sharePortFlags struct {
+	server *string
+	token  *string
+	quiet  *bool
+}
+
+// newSharePortFlagSet defines the `expose share-port` flags (see
+// newShareFlagSet for why this is separate from runSharePort).
+func newSharePortFlagSet() (*flag.FlagSet, *sharePortFlags) {
 	fs := flag.NewFlagSet("expose share-port", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
-	var (
-		server = fs.String("server", "", "expose-server URL or named server from config")
-		token  = fs.String("token", "", "auth token (defaults to config)")
-		quiet  = fs.Bool("quiet", false, "suppress informational log output")
-	)
+	f := &sharePortFlags{
+		server: fs.String("server", "", "expose-server URL or named server from config"),
+		token:  fs.String("token", "", "auth token (defaults to config)"),
+		quiet:  fs.Bool("quiet", false, "suppress informational log output"),
+	}
 	fs.Usage = func() {
 		fmt.Fprintf(fs.Output(), "usage: expose share-port [flags] <local-port>\n\nflags:\n")
 		fs.PrintDefaults()
 	}
+	return fs, f
+}
+
+func runSharePort(args []string) error {
+	fs, f := newSharePortFlagSet()
+	server, token, quiet := f.server, f.token, f.quiet
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
