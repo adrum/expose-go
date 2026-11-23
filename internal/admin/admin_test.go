@@ -393,3 +393,22 @@ func TestRegenerateUserTokenIssuesNewToken(t *testing.T) {
 		t.Errorf("new token shown again on reload")
 	}
 }
+
+func TestSearchBoxReflectsQuery(t *testing.T) {
+	srv := newTestServer(t)
+	defer srv.Close()
+	for _, page := range []string{"/users", "/sites"} {
+		body := getBody(t, srv.URL+page+"?q=ali%22ce", http.StatusOK)
+		if !strings.Contains(body, `name="q" value="ali&#34;ce"`) {
+			t.Errorf("%s: search box not prefilled (escaped) from ?q=", page)
+		}
+		res, err := http.Get(srv.URL + page + "/rows?q=ali")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if got := res.Header.Get("HX-Replace-Url"); got != page+"?q=ali" {
+			t.Errorf("%s/rows HX-Replace-Url = %q", page, got)
+		}
+	}
+}

@@ -9,7 +9,7 @@
           hx-target="#users-tbody"
           hx-trigger="input changed delay:200ms from:find input, search from:find input"
           hx-swap="innerHTML">
-        <input type="search" name="q" placeholder="Search name or token…"
+        <input type="search" name="q" value="{{ .Query }}" placeholder="Search name or token…"
                class="w-72 rounded border border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 px-3 py-2 text-sm focus:border-primary focus:ring-0 focus:outline-none">
     </form>
 </header>

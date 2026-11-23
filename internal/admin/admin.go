@@ -16,6 +16,7 @@ import (
 	"html/template"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 )
@@ -99,12 +100,15 @@ func (h *handler) redirectHome(w http.ResponseWriter, r *http.Request) {
 
 type sitesData struct {
 	baseData
+	// Query is the search box's value (?q=), so a reload keeps the search.
+	Query string
 	Sites []Site
 }
 
 func (h *handler) sitesIndex(w http.ResponseWriter, r *http.Request) {
 	data := sitesData{
 		baseData: h.base(r, "Sites", "sites"),
+		Query:    r.URL.Query().Get("q"),
 		Sites:    h.ds.Sites(r.URL.Query().Get("q")),
 	}
 	h.render(w, "sites", data)
@@ -115,11 +119,14 @@ func (h *handler) sitesRows(w http.ResponseWriter, r *http.Request) {
 		baseData: h.base(r, "Sites", "sites"),
 		Sites:    h.ds.Sites(r.URL.Query().Get("q")),
 	}
+	replaceSearchURL(w, "/sites", r.URL.Query().Get("q"))
 	h.renderFragment(w, "sites-rows", data)
 }
 
 type usersData struct {
 	baseData
+	// Query is the search box's value (?q=), so a reload keeps the search.
+	Query    string
 	Users    []User
 	Total    int
 	Page     int
@@ -147,6 +154,7 @@ func (h *handler) usersIndex(w http.ResponseWriter, r *http.Request) {
 	f := takeFlash(w, r)
 	h.render(w, "users", usersData{
 		baseData: h.base(r, "Users", "users"),
+		Query:    r.URL.Query().Get("q"),
 		Users:    users,
 		Total:    total,
 		Page:     page,
@@ -167,6 +175,7 @@ func (h *handler) usersRows(w http.ResponseWriter, r *http.Request) {
 	if last < 1 {
 		last = 1
 	}
+	replaceSearchURL(w, "/users", r.URL.Query().Get("q"))
 	h.renderFragment(w, "users-rows", usersData{
 		baseData: h.base(r, "Users", "users"),
 		Users:    users,
@@ -358,4 +367,15 @@ func mustParseTemplates() *template.Template {
 		panic(err)
 	}
 	return tpl
+}
+
+// replaceSearchURL tells htmx to rewrite the address bar to the page's
+// search URL after a live-search request, so a reload or a copied link keeps
+// the search (the box itself is filled from ?q= on page load).
+func replaceSearchURL(w http.ResponseWriter, page, q string) {
+	if q == "" {
+		w.Header().Set("HX-Replace-Url", page)
+		return
+	}
+	w.Header().Set("HX-Replace-Url", page+"?"+url.Values{"q": {q}}.Encode())
 }
