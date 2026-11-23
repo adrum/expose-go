@@ -1,6 +1,9 @@
 package sqlstore_test
 
 import (
+	"database/sql"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/adrum/expose-go/internal/sqlstore"
@@ -37,4 +40,42 @@ func TestRedactDSN(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenRejectsForeignUsersTable(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "foreign.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Shape of the PHP expose-server's users table.
+	if _, err := db.Exec(`CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, auth_token TEXT,
+		can_specify_subdomains INTEGER, created_at TEXT, updated_at TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+
+	_, err = sqlstore.Open(path)
+	if err == nil {
+		t.Fatal("expected Open to reject a users table without the expected columns")
+	}
+	for _, want := range []string{"token", "auth_token", "-db"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("error %q should mention %q", err, want)
+		}
+	}
+}
+
+func TestOpenAcceptsOwnSchemaOnReopen(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "own.db")
+	s, err := sqlstore.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.Close()
+	s, err = sqlstore.Open(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	_ = s.Close()
 }
