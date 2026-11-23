@@ -47,6 +47,10 @@ type Conn struct {
 // NewConn wraps t.
 func NewConn(t FrameTransport) *Conn { return &Conn{t: t} }
 
+// Transport returns the underlying FrameTransport, for adapter-specific
+// features (such as WebSocket keepalive) the protocol layer doesn't model.
+func (c *Conn) Transport() FrameTransport { return c.t }
+
 // Close closes the underlying transport.
 func (c *Conn) Close() error { return c.t.Close() }
 

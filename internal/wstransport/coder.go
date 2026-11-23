@@ -5,8 +5,11 @@ package wstransport
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"time"
 
 	"github.com/coder/websocket"
 
@@ -76,4 +79,59 @@ func (w *CoderConn) WriteFrame(ctx context.Context, kind protocol.FrameKind, dat
 // Close closes the underlying WebSocket with a normal-closure status.
 func (w *CoderConn) Close() error {
 	return w.c.Close(websocket.StatusNormalClosure, "")
+}
+
+// DefaultKeepaliveInterval is how often control connections ping the peer.
+// It keeps idle tunnels alive through proxies that drop quiet connections
+// (Cloudflare closes idle WebSockets after ~100s, nginx's default
+// proxy_read_timeout is 60s) and bounds how long a dead peer goes unnoticed.
+const DefaultKeepaliveInterval = 30 * time.Second
+
+// DefaultKeepaliveMisses is how many consecutive unanswered pings close the
+// connection.
+const DefaultKeepaliveMisses = 3
+
+// Keepalive pings the peer every interval until ctx is done or the
+// connection closes. A ping counts as missed when no pong arrives within
+// interval; after misses consecutive misses the connection is closed, so a
+// blocked reader returns an error and the caller can reconnect.
+//
+// Pings and pongs are standard WebSocket control frames that any compliant
+// peer answers, so this works against clients and servers that never ping
+// themselves. Pongs are consumed by the reader, so Keepalive must run while
+// another goroutine is reading the connection (as control loops always do).
+// It blocks; run it in its own goroutine.
+func (w *CoderConn) Keepalive(ctx context.Context, interval time.Duration, misses int) {
+	if interval <= 0 {
+		return
+	}
+	if misses < 1 {
+		misses = 1
+	}
+	t := time.NewTicker(interval)
+	defer t.Stop()
+	missed := 0
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+		pctx, cancel := context.WithTimeout(ctx, interval)
+		err := w.c.Ping(pctx)
+		cancel()
+		switch {
+		case err == nil:
+			missed = 0
+		case ctx.Err() != nil, errors.Is(err, net.ErrClosed):
+			return
+		default:
+			missed++
+			if missed >= misses {
+				// The peer isn't answering, so skip the close handshake.
+				_ = w.c.CloseNow()
+				return
+			}
+		}
+	}
 }
