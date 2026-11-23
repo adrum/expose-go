@@ -174,7 +174,7 @@ func dnsString(d config.DNSSetting) string {
 
 func runServers(args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: expose servers <add|rm|list|token|domain> ...")
+		return errors.New("usage: expose servers <add|rm|rename|list|token|domain> ...")
 	}
 	switch args[0] {
 	case "add":
@@ -183,6 +183,8 @@ func runServers(args []string) error {
 		return runServersRm(args[1:])
 	case "list", "ls":
 		return runServersList(args[1:])
+	case "rename", "mv":
+		return runServersRename(args[1:])
 	case "token":
 		return runServersToken(args[1:])
 	case "domain":
@@ -280,6 +282,42 @@ func runServersRm(args []string) error {
 		return err
 	}
 	fmt.Printf("removed server %s from %s\n", name, path)
+	return nil
+}
+
+// runServersRename renames a server, keeping its host, port, token and
+// domain, and moves default_server along with it.
+func runServersRename(args []string) error {
+	if len(args) != 2 {
+		return errors.New("usage: expose servers rename <old> <new>")
+	}
+	oldName, newName := args[0], args[1]
+	if strings.TrimSpace(newName) == "" {
+		return errors.New("new server name must not be empty")
+	}
+	cfg, _, path, err := loadOrDefault()
+	if err != nil {
+		return err
+	}
+	spec, ok := cfg.Servers[oldName]
+	if !ok {
+		return fmt.Errorf("no server named %q", oldName)
+	}
+	if oldName == newName {
+		return fmt.Errorf("server is already named %q", newName)
+	}
+	if _, exists := cfg.Servers[newName]; exists {
+		return fmt.Errorf("a server named %q already exists; remove it first with `expose servers rm %s`", newName, newName)
+	}
+	delete(cfg.Servers, oldName)
+	cfg.Servers[newName] = spec
+	if cfg.DefaultServer == oldName {
+		cfg.DefaultServer = newName
+	}
+	if err := saveTo(path, cfg); err != nil {
+		return err
+	}
+	fmt.Printf("renamed server %s to %s in %s\n", oldName, newName, path)
 	return nil
 }
 

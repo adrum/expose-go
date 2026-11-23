@@ -593,3 +593,55 @@ func TestHelpManualCoversEveryCommand(t *testing.T) {
 		t.Error("manual missing config lookup section")
 	}
 }
+
+func TestServersRenameKeepsSettingsAndDefault(t *testing.T) {
+	for _, ext := range []string{"yaml", "php"} {
+		t.Run(ext, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config."+ext)
+			t.Setenv("EXPOSE_CONFIG_FILE", path)
+			if err := runServersAdd([]string{"old", "self.example", "8443", "--token", "tok", "--domain", "d.example"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := runDefaultServer([]string{"old"}); err != nil {
+				t.Fatal(err)
+			}
+			if err := runServersRename([]string{"old", "new"}); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := config.LoadFile(path, config.FormatUnknown)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, ok := cfg.Servers["old"]; ok {
+				t.Fatal("old name still present")
+			}
+			s := cfg.Servers["new"]
+			if s.Host != "self.example" || s.Port != 8443 || s.AuthToken != "tok" || s.DefaultDomain == nil || *s.DefaultDomain != "d.example" {
+				t.Fatalf("new = %#v", s)
+			}
+			if cfg.DefaultServer != "new" {
+				t.Fatalf("default_server = %q, want new", cfg.DefaultServer)
+			}
+		})
+	}
+}
+
+func TestServersRenameRefusesBadNames(t *testing.T) {
+	withConfigFile(t)
+	if err := runServersAdd([]string{"a", "a.example", "443"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runServersAdd([]string{"b", "b.example", "443"}); err != nil {
+		t.Fatal(err)
+	}
+	cases := [][]string{{"a", "b"}, {"nope", "c"}, {"a", "a"}, {"a", " "}, {"a"}}
+	for _, args := range cases {
+		if err := runServersRename(args); err == nil {
+			t.Errorf("rename %v: expected error", args)
+		}
+	}
+	// A refused rename through dispatch exits non-zero via main's error path.
+	if err := dispatch([]string{"servers", "rename", "a", "b"}); err == nil {
+		t.Error("dispatch rename onto existing name: expected error")
+	}
+}

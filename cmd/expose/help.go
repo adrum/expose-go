@@ -131,6 +131,14 @@ anywhere in the arguments.`,
 					MutatesConfig: true,
 				},
 				{
+					Name:    "servers rename",
+					Usage:   "expose servers rename <old> <new>",
+					Summary: "rename a server, keeping its host, port, token and domain",
+					Description: `default_server follows the rename when it pointed at <old>. Fails if
+<old> doesn't exist or <new> already does.`,
+					MutatesConfig: true,
+				},
+				{
 					Name:    "servers list",
 					Usage:   "expose servers list [--json]",
 					Summary: `list servers; "*" marks the default`,
