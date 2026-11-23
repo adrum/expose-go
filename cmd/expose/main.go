@@ -83,8 +83,8 @@ func dispatch(args []string) error {
 	}
 	// Config subcommands answer -h/--help anywhere in their arguments
 	// instead of taking it as a value (and saving it).
-	if _, ok := commandHelp[args[0]]; ok && wantsHelp(args[1:]) {
-		return printCommandHelp(args[0])
+	if _, ok := findCommand(args[0]); ok && wantsHelp(args[1:]) {
+		return printCommandHelp(helpTopic(args))
 	}
 	switch args[0] {
 	case "share":

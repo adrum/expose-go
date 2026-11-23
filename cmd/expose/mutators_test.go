@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"flag"
 	"io"
 	"os"
 	"path/filepath"
@@ -519,16 +520,76 @@ func TestHelpFlagNeverMutatesConfig(t *testing.T) {
 }
 
 func TestHelpCommand(t *testing.T) {
-	for cmd := range commandHelp {
-		out := captureStdout(t, func() error { return dispatch([]string{"help", cmd}) })
-		if !strings.HasPrefix(out, "usage: expose "+cmd) {
-			t.Errorf("help %s = %q", cmd, out)
+	for _, c := range catalog() {
+		out := captureStdout(t, func() error { return dispatch([]string{"help", c.Name}) })
+		if !strings.HasPrefix(out, "usage: "+c.Usage) {
+			t.Errorf("help %s = %q", c.Name, out)
 		}
+	}
+	out := captureStdout(t, func() error { return dispatch([]string{"help", "servers", "add"}) })
+	if !strings.Contains(out, "-token <string>") {
+		t.Errorf("help servers add = %q", out)
 	}
 	if out := captureStdout(t, func() error { return dispatch([]string{"help"}) }); !strings.Contains(out, "expose servers list") {
 		t.Errorf("root help = %q", out)
 	}
 	if err := dispatch([]string{"help", "nope"}); err == nil {
 		t.Error("expected error for unknown help topic")
+	}
+}
+
+func TestHelpShareListsRealFlags(t *testing.T) {
+	out := captureStdout(t, func() error { return dispatch([]string{"share", "--help"}) })
+	fs, _ := newShareFlagSet()
+	fs.VisitAll(func(f *flag.Flag) {
+		if !strings.Contains(out, "  -"+f.Name) {
+			t.Errorf("share help missing -%s", f.Name)
+		}
+	})
+}
+
+func TestHelpJSONCatalog(t *testing.T) {
+	out := captureStdout(t, func() error { return dispatch([]string{"help", "--json"}) })
+	var got struct {
+		Name     string       `json:"name"`
+		Commands []commandDoc `json:"commands"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		t.Fatalf("unmarshal: %v\n%s", err, out)
+	}
+	byName := map[string]commandDoc{}
+	var walk func([]commandDoc)
+	walk = func(cs []commandDoc) {
+		for _, c := range cs {
+			byName[c.Name] = c
+			walk(c.Subcommands)
+		}
+	}
+	walk(got.Commands)
+	for _, name := range []string{"share", "dns", "servers list", "servers token", "config", "config path"} {
+		if _, ok := byName[name]; !ok {
+			t.Errorf("catalog missing %q", name)
+		}
+	}
+	if !byName["dns"].MutatesConfig || byName["servers list"].MutatesConfig {
+		t.Error("mutates_config wrong for dns / servers list")
+	}
+	if byName["servers list"].JSONOutput == "" || byName["config"].JSONOutput == "" {
+		t.Error("json_output missing")
+	}
+	if len(byName["share"].Flags) < 10 {
+		t.Errorf("share flags = %d", len(byName["share"].Flags))
+	}
+}
+
+func TestHelpManualCoversEveryCommand(t *testing.T) {
+	out := captureStdout(t, func() error { return dispatch([]string{"help", "--all"}) })
+	for _, c := range catalog() {
+		if !strings.Contains(out, "usage: "+c.Usage) {
+			t.Errorf("manual missing %s", c.Name)
+		}
+	}
+	if !strings.Contains(out, "~/.config/expose") {
+		t.Error("manual missing config lookup section")
 	}
 }
