@@ -142,6 +142,12 @@ type Options struct {
 	// their payloads have no HTTP-level structure to surface.
 	Recorder Recorder
 
+	// KeepaliveInterval is how often the client pings the server on the
+	// control connection; after wstransport.DefaultKeepaliveMisses
+	// unanswered pings it drops the connection so RunWithRetry reconnects.
+	// Zero uses wstransport.DefaultKeepaliveInterval; negative disables.
+	KeepaliveInterval time.Duration
+
 	// Logger receives diagnostic messages. nil disables logging.
 	Logger *log.Logger
 }
@@ -288,6 +294,21 @@ var ErrPeerClosed = errors.New("client: peer closed connection")
 //   - *FatalError on a server-initiated fatal event (do not retry).
 //   - ErrPeerClosed on any other peer/transport disconnect (retry).
 func (s *Session) Run(ctx context.Context) error {
+	// Ping the server so idle tunnels survive proxies that drop quiet
+	// connections (Cloudflare ~100s, nginx 60s) and a dead server is
+	// noticed. Any WebSocket server answers pings, including ones that
+	// never ping themselves.
+	interval := s.opts.KeepaliveInterval
+	if interval == 0 {
+		interval = wstransport.DefaultKeepaliveInterval
+	}
+	if ka, ok := s.conn.Transport().(interface {
+		Keepalive(context.Context, time.Duration, int)
+	}); ok && interval > 0 {
+		kctx, stopKeepalive := context.WithCancel(ctx)
+		defer stopKeepalive()
+		go ka.Keepalive(kctx, interval, wstransport.DefaultKeepaliveMisses)
+	}
 	for {
 		env, err := s.conn.ReadEvent(ctx)
 		if err != nil {
