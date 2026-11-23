@@ -57,6 +57,7 @@ func run() error {
 		publicBurst       = flag.Int("public-burst", 0, "per-subdomain public-traffic burst size (0 = same as -public-rps)")
 		authBurst         = flag.Int("auth-failure-burst", 10, "failed auth attempts allowed per source IP within -auth-failure-window before throttling (0 = unlimited)")
 		authWindow        = flag.Duration("auth-failure-window", 5*time.Minute, "sliding window for -auth-failure-burst")
+		keepalive         = flag.Duration("keepalive-interval", 30*time.Second, "ping authenticated control connections this often and drop them after 3 unanswered pings, keeping idle tunnels alive through proxies (0 = disabled)")
 		trustForwardedFor = flag.Bool("trust-forwarded-for", false, "honor the X-Forwarded-For header when computing source IPs (only safe behind a trusted reverse proxy)")
 		adminUser     = flag.String("admin-user", "", "if set with -admin-pass, require HTTP Basic auth on the admin dashboard")
 		adminPass     = flag.String("admin-pass", "", "see -admin-user")
@@ -170,6 +171,7 @@ func run() error {
 		TCPPortRange:            [2]int{*tcpPortMin, *tcpPortMax},
 		AuthFailureLimiter:      authLimiter,
 		TrustForwardedFor:       *trustForwardedFor,
+		KeepaliveInterval:       *keepalive,
 		Logger:                  logger,
 	})
 	tunnel := server.TunnelHandler(server.TunnelOptions{

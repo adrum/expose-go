@@ -89,8 +89,20 @@ type ControlOptions struct {
 	// otherwise it lets a client spoof its IP.
 	TrustForwardedFor bool
 
+	// KeepaliveInterval, when positive, makes the server ping authenticated
+	// control connections at this interval and drop them after
+	// wstransport.DefaultKeepaliveMisses unanswered pings. Zero disables it.
+	// Proxy connections are short-lived and are never pinged.
+	KeepaliveInterval time.Duration
+
 	// Logger receives structured diagnostic messages. nil disables logging.
 	Logger *slog.Logger
+}
+
+// keepaliver is implemented by transports that support WebSocket keepalive
+// (wstransport.CoderConn). In-memory test transports don't.
+type keepaliver interface {
+	Keepalive(ctx context.Context, interval time.Duration, misses int)
 }
 
 // AuthRequest carries per-connection information from the HTTP upgrade that
@@ -373,6 +385,14 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 			cancelLoop()
 		})
 		defer timer.Stop()
+	}
+
+	// Ping the client so idle tunnels survive proxies that drop quiet
+	// connections and a vanished client is noticed (its read then fails).
+	if ka, ok := conn.Transport().(keepaliver); ok && opts.KeepaliveInterval > 0 {
+		kctx, stopKeepalive := context.WithCancel(loopCtx)
+		defer stopKeepalive()
+		go ka.Keepalive(kctx, opts.KeepaliveInterval, wstransport.DefaultKeepaliveMisses)
 	}
 
 	// Steady state: there are currently no client→server steady-state events
