@@ -22,3 +22,6 @@ coverage.html
 # Local env
 .env
 *.local*
+
+# Local docs
+docs/*
