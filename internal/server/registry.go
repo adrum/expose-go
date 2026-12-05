@@ -134,6 +134,20 @@ func (r *Registry) AddSite(s *Site) error {
 	return nil
 }
 
+// ReplaceSite registers s in place of old, only while old is still the site
+// registered for its subdomain. The user's site count is unchanged: one
+// session takes over from another. old's own deferred RemoveSite is then a
+// no-op, since the stored client_id no longer matches it.
+func (r *Registry) ReplaceSite(old, s *Site) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.sites[s.Subdomain] != old {
+		return false
+	}
+	r.sites[s.Subdomain] = s
+	return true
+}
+
 // RemoveSite removes the site for subdomain only if the stored entry matches
 // the given client_id (so a stale defer from a replaced connection cannot
 // evict the live one).

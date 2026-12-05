@@ -341,13 +341,23 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 		Control:     conn,
 	}
 	if err := opts.Registry.AddSite(site); err != nil {
-		if errors.Is(err, ErrSubdomainTaken) {
+		if !errors.Is(err, ErrSubdomainTaken) {
+			return err
+		}
+		// A client reconnecting after a network change finds its own old
+		// session still registered: the server only drops it after three
+		// unanswered keepalive pings, minutes later. When the subdomain's
+		// holder is the same signed-in user and no longer answers a ping,
+		// this connection takes over. A holder that answers keeps it, so two
+		// live clients asking for one subdomain never trade it back and forth.
+		old := opts.Registry.LookupSite(subdomain)
+		if old == nil || !staleSessionOf(ctx, old, user) || !opts.Registry.ReplaceSite(old, site) {
 			_ = conn.SendEvent(ctx, protocol.EventSubdomainTaken, protocol.Message{
 				Message: fmt.Sprintf("subdomain %q is already in use", subdomain),
 			})
 			return err
 		}
-		return err
+		_ = old.Control.Close()
 	}
 	defer opts.Registry.RemoveSite(subdomain, clientID)
 
@@ -602,4 +612,23 @@ func newRequestID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// staleTakeoverPing is how long a subdomain's current holder has to answer a
+// ping before a reconnecting session of the same user replaces it.
+const staleTakeoverPing = 3 * time.Second
+
+// staleSessionOf reports whether site belongs to user (a signed-in one, never
+// the shared AnonymousUser) and its control connection has stopped answering.
+func staleSessionOf(ctx context.Context, site *Site, user *User) bool {
+	if user == nil || user.ID == 0 || site.UserID != user.ID || site.Control == nil {
+		return false
+	}
+	pinger, ok := site.Control.Transport().(interface{ Ping(context.Context) error })
+	if !ok {
+		return false // can't tell, so treat it as alive
+	}
+	pctx, cancel := context.WithTimeout(ctx, staleTakeoverPing)
+	defer cancel()
+	return pinger.Ping(pctx) != nil
 }

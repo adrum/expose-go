@@ -81,6 +81,13 @@ func (w *CoderConn) Close() error {
 	return w.c.Close(websocket.StatusNormalClosure, "")
 }
 
+// Ping sends one WebSocket ping and waits for its pong. Pongs are consumed
+// by the reader, so another goroutine must be reading the connection, as a
+// control loop always is.
+func (w *CoderConn) Ping(ctx context.Context) error {
+	return w.c.Ping(ctx)
+}
+
 // DefaultKeepaliveInterval is how often control connections ping the peer.
 // It keeps idle tunnels alive through proxies that drop quiet connections
 // (Cloudflare closes idle WebSockets after ~100s, nginx's default

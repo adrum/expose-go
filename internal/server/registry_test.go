@@ -146,3 +146,29 @@ func (nopCloser) Close() error { return nil }
 type countingCloser struct{ calls int }
 
 func (c *countingCloser) Close() error { c.calls++; return nil }
+
+func TestReplaceSiteOnlySwapsTheCurrentHolder(t *testing.T) {
+	r := NewRegistry()
+	old := &Site{Subdomain: "apps", ClientID: "c1", UserID: 7}
+	if err := r.AddSite(old); err != nil {
+		t.Fatal(err)
+	}
+	next := &Site{Subdomain: "apps", ClientID: "c2", UserID: 7}
+	if !r.ReplaceSite(old, next) {
+		t.Fatal("ReplaceSite refused the current holder")
+	}
+	if got := r.LookupSite("apps"); got != next {
+		t.Fatalf("LookupSite = %+v, want the replacement", got)
+	}
+	if r.ReplaceSite(old, &Site{Subdomain: "apps", ClientID: "c3", UserID: 7}) {
+		t.Fatal("ReplaceSite swapped a site that was no longer the holder")
+	}
+	// The replaced session's deferred cleanup must not evict the new one.
+	r.RemoveSite("apps", "c1")
+	if r.LookupSite("apps") != next {
+		t.Fatal("the old session's RemoveSite evicted its replacement")
+	}
+	if n := r.CountForUser(7); n != 1 {
+		t.Fatalf("CountForUser = %d, want 1 (one session replaced another)", n)
+	}
+}

@@ -218,3 +218,37 @@ func TestControlHandlerEndToEnd(t *testing.T) {
 		t.Fatalf("unexpected auth payload: %+v", auth)
 	}
 }
+
+// pingTransport is a fakeTransport whose Ping answers with err.
+type pingTransport struct {
+	fakeTransport
+	err error
+}
+
+func (p *pingTransport) Ping(context.Context) error { return p.err }
+
+// A reconnecting session takes over its subdomain only from the same signed-in
+// user's session, and only when that one has stopped answering pings.
+func TestStaleSessionOf(t *testing.T) {
+	dead := &Site{UserID: 7, Control: protocol.NewConn(&pingTransport{err: io.EOF})}
+	alive := &Site{UserID: 7, Control: protocol.NewConn(&pingTransport{})}
+	unknown := &Site{UserID: 7, Control: protocol.NewConn(&fakeTransport{})}
+	anon := &Site{UserID: 0, Control: protocol.NewConn(&pingTransport{err: io.EOF})}
+	me, other := &User{ID: 7}, &User{ID: 8}
+	for _, tc := range []struct {
+		name string
+		site *Site
+		user *User
+		want bool
+	}{
+		{"same user, dead", dead, me, true},
+		{"same user, still answering", alive, me, false},
+		{"same user, can't ping", unknown, me, false},
+		{"another user", dead, other, false},
+		{"anonymous", anon, AnonymousUser, false},
+	} {
+		if got := staleSessionOf(context.Background(), tc.site, tc.user); got != tc.want {
+			t.Errorf("%s: staleSessionOf = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
