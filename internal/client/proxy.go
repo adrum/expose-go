@@ -397,7 +397,12 @@ func (s *Session) handleHTTPRequest(ctx context.Context, proxy *protocol.Conn, p
 		}{io.MultiReader(bytes.NewReader(body), resp.Body), resp.Body}
 	}
 
-	// Send status + headers as one frame.
+	// Send status + headers as one frame. The server hijacks one public
+	// connection per tunneled request and closes it afterward, so tell the
+	// visitor not to reuse it; otherwise a follow-up request sent on the
+	// pooled connection fails with EOF (and non-idempotent ones aren't
+	// retried).
+	resp.Header.Set("Connection", "close")
 	var hdr bytes.Buffer
 	fmt.Fprintf(&hdr, "HTTP/%d.%d %s\r\n", resp.ProtoMajor, resp.ProtoMinor, resp.Status)
 	if err := resp.Header.Write(&hdr); err != nil {
@@ -471,6 +476,7 @@ func (s *Session) deliverResponse(ctx context.Context, proxy *protocol.Conn, par
 	body, _ := io.ReadAll(resp.Body)
 	_ = resp.Body.Close()
 	resp.Header.Set("Content-Length", strconv.Itoa(len(body)))
+	resp.Header.Set("Connection", "close")
 
 	statusText := resp.Status
 	if statusText == "" {
