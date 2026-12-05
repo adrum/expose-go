@@ -11,9 +11,6 @@ Wire-compatible with the PHP reference implementation maintained by
 [`exposedev/expose`](https://github.com/exposedev/expose). This project is
 an independent reimplementation, not affiliated with Beyond Code.
 
-> **Status: spec-only.** The wire and config contracts are documented in
-> `docs/`; no production code yet. Track issues / PRs for progress.
-
 ## Why
 
 - **One binary, no runtime.** Drop `expose` or `expose-server` on a box
@@ -63,7 +60,6 @@ if err := tunnel.Forward(ctx, "localhost:3000"); err != nil {
 
 ```
 .
-├── docs/                ← specs (canonical contract)
 ├── tunnel/              ← protocol library (embeddable)
 │   ├── proto/           ← wire format: frames, JSON events
 │   ├── client/          ← Dial(), Forward(), close
@@ -77,21 +73,12 @@ if err := tunnel.Forward(ctx, "localhost:3000"); err != nil {
 
 The `tunnel/` package is the primary deliverable. Everything else builds on it.
 
-## Documents
-
-- **[docs/protocol.md](docs/protocol.md)** — the wire protocol between
-  expose clients and expose-server. Frame schemas, state machines, error
-  semantics, open ambiguities, compatibility test plan.
-- **[docs/client-config.md](docs/client-config.md)** — local UX for the
-  client config: PHP backwards compatibility, new YAML format, lookup
-  order, read/write/mutate strategy.
-
 ## Compatibility target
 
 Functional parity with the PHP reference, not byte-exactness:
 
-- **MUST pass:** scenarios from `docs/protocol.md` §13 with byte-exact
-  upstream response bodies and TCP byte streams. PHP clients work against
+- **MUST pass:** byte-exact upstream response bodies and TCP byte
+  streams. PHP clients work against
   the Go server and vice versa.
 - **SHOULD pass:** identical event-name sequences on the control channel,
   identical header injection.
@@ -99,14 +86,11 @@ Functional parity with the PHP reference, not byte-exactness:
 - **NOT REQUIRED:** byte-exact HTTP header serialization, identical chunk
   boundaries, bug-for-bug error reproduction.
 
-See `docs/protocol.md` §11 for the open-ambiguity punchlist.
-
 ## Credits
 
 Inspired by, and designed to interoperate with, Beyond Code's PHP
-implementation of [expose](https://expose.dev). The specs in `docs/` were
-reverse-engineered from `exposedev/server` and `exposedev/expose` at the
-pin documented in `docs/protocol.md` §0.
+implementation of [expose](https://expose.dev), reverse-engineered from
+`exposedev/server` and `exposedev/expose`.
 
 ## License
 
