@@ -25,11 +25,11 @@ jobs:
       GOOS: ${{ matrix.target.os }}
       GOARCH: ${{ matrix.target.arch }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version: stable
           cache: true
@@ -60,7 +60,7 @@ jobs:
           sha256sum "out/${name}.tar.gz" > "out/${name}.tar.gz.sha256"
           echo "artifact=${name}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.pkg.outputs.artifact }}
           path: |
