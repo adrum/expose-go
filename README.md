@@ -1,96 +1,123 @@
 # expose-go
 
-A Go implementation of the [expose](https://expose.dev) tunnel system —
-single static binary for both the **client** and the **server**, plus an
-embeddable Go library (`tunnel/`) so other Go applications can expose local
-ports without shelling out.
+A Go implementation of the [expose](https://expose.dev) tunnel client and
+server. Each is a single static binary with no PHP runtime, and the server
+ships as a container image.
 
-Wire-compatible with the PHP reference implementation maintained by
-[Beyond Code](https://beyondco.de) at
-[`exposedev/server`](https://github.com/exposedev/server) and
-[`exposedev/expose`](https://github.com/exposedev/expose). This project is
-an independent reimplementation, not affiliated with Beyond Code.
-
-## Why
-
-- **One binary, no runtime.** Drop `expose` or `expose-server` on a box
-  (or in a Kubernetes pod) and it works. No PHP, no Composer, no event-loop
-  blocking quirks.
-- **Embeddable.** `import "github.com/adrum/expose-go/tunnel/client"` from
-  any Go application that wants to expose its local port — same pattern as
-  `ngrok-go`.
-- **Compatible.** Talks to existing expose clients and existing
-  expose-servers without modification. Your existing PHP `~/.expose/config.php`
-  still works; new configs go in `~/.config/expose/`.
+It speaks the same protocol as the PHP implementation maintained by
+[Beyond Code](https://beyondco.de)
+([`exposedev/expose`](https://github.com/exposedev/expose) and
+[`exposedev/server`](https://github.com/exposedev/server)), and reads
+existing PHP client configs. This is an independent reimplementation, not
+affiliated with Beyond Code.
 
 ## Install
 
-> Releases will appear on the [Releases page](../../releases) once the first
-> tagged build lands. Until then, build from source:
+Download a binary for Linux (amd64, arm64) or macOS (arm64) from the
+[releases page](https://github.com/adrum/expose-go/releases). Each archive
+contains both `expose` and `expose-server`.
+
+Or build from source with Go 1.25+:
 
 ```sh
 go install github.com/adrum/expose-go/cmd/expose@latest
 go install github.com/adrum/expose-go/cmd/expose-server@latest
 ```
 
-## Usage
+The server is also published as a container image:
 
 ```sh
-expose share http://localhost:3000
-expose-server serve --port 8080 expose.example.com
+docker pull ghcr.io/adrum/expose-go:latest
 ```
 
-See `expose --help` and `expose-server --help` for the full surface.
+## Client
 
-## Embedding
+Point the client at a server once, then share local sites:
 
-```go
-import "github.com/adrum/expose-go/tunnel/client"
+```sh
+expose servers add mine tunnel.example.com 443 --token <your-token>
+expose default-server mine
 
-tunnel, err := client.Dial(ctx, "expose.example.com", client.WithToken("..."))
-if err != nil { return err }
-defer tunnel.Close()
-
-if err := tunnel.Forward(ctx, "localhost:3000"); err != nil {
-    return err
-}
+expose share myapp.test              # or: expose myapp.test
+expose share -subdomain demo localhost:3000
+expose share-port 5432               # raw TCP, if the server allows it
 ```
 
-## Layout
+Flags go before the site. Useful `share` flags:
 
+- `-subdomain` requests a specific subdomain.
+- `-basic-auth user:pass` or `-magic-auth @example.com` puts a login in
+  front of the public URL.
+- `-rewrite-assets` rewrites absolute local URLs in HTML, CSS and JS to the
+  public URL. A Laravel Vite dev server (`public/hot`) is detected and
+  tunneled automatically.
+- `-dns 127.0.0.1` resolves local `.test` sites through a dev environment's
+  resolver (Herd, Valet, Butler).
+- `-qr` prints a QR code of the public URL.
+
+A local request inspector runs at `http://127.0.0.1:4040` while a tunnel is
+open, with request replay. Disable it with `-no-inspector`.
+
+Run `expose help <command>` for every flag, or `expose help --all` for the
+full manual.
+
+### Configuration
+
+The client uses `$EXPOSE_CONFIG_FILE` if set, otherwise the first of
+`./.expose.{yaml,yml,php}`, `~/.config/expose/config.{yaml,yml,php}`, then
+the PHP client's `~/.expose/config.php`. Existing PHP configs work unchanged.
+`expose migrate-config` converts one to YAML and keeps the original.
+`expose config path` shows which file is in use.
+
+## Server
+
+```sh
+expose-server -hostname tunnel.example.com -validate-tokens \
+  -seed-token <your-token> -admin-user admin -admin-pass <password>
 ```
-.
-├── tunnel/              ← protocol library (embeddable)
-│   ├── proto/           ← wire format: frames, JSON events
-│   ├── client/          ← Dial(), Forward(), close
-│   └── server/          ← Listen(), accept, route
-├── config/              ← shared config loader (PHP + YAML)
-├── cmd/
-│   ├── expose/          ← client CLI binary
-│   └── expose-server/   ← server binary
-└── tests/compat/        ← docker-compose harness running PHP↔Go matrices
+
+Tunnels are served on subdomains of `-hostname`, and the admin dashboard
+(users, tokens, connected sites, settings) is served on the hostname itself.
+The server listens on plain HTTP (`-addr`, default `:8080`). Put a TLS proxy
+in front of it that covers both `tunnel.example.com` and
+`*.tunnel.example.com`, and pass `-trust-forwarded-for` if that proxy sets
+`X-Forwarded-For`.
+
+Other notable flags:
+
+- `-db` takes a SQLite file (the default) or `mysql://user:pass@tcp(host:3306)/expose`.
+- `-allow-tcp` with `-tcp-port-min` / `-tcp-port-max` enables TCP tunnels.
+- `-oidc-issuer`, `-oidc-client-id`, `-oidc-client-secret`,
+  `-oidc-redirect-url` and `-oidc-allowed-emails` protect the admin
+  dashboard with single sign-on instead of a password.
+- `-public-rps`, `-auth-failure-burst` and `-reserved-subdomains` limit
+  abuse.
+
+Run `expose-server -h` for the full list.
+
+### Docker
+
+The image runs `expose-server` as a non-root user and keeps its SQLite
+database in `/data`. Passing arguments replaces the defaults, so include
+`-addr` and `-db`:
+
+```sh
+docker run -d -p 8080:8080 -v expose-data:/data ghcr.io/adrum/expose-go:latest \
+  -addr=:8080 -db=/data/expose-server.db -hostname=tunnel.example.com \
+  -validate-tokens -seed-token=<your-token>
 ```
 
-The `tunnel/` package is the primary deliverable. Everything else builds on it.
+The image also contains the client: `docker run --entrypoint expose ...`.
 
-## Compatibility target
+## Development
 
-Functional parity with the PHP reference, not byte-exactness:
+```sh
+go vet ./...
+go test -race ./...
+```
 
-- **MUST pass:** byte-exact upstream response bodies and TCP byte
-  streams. PHP clients work against
-  the Go server and vice versa.
-- **SHOULD pass:** identical event-name sequences on the control channel,
-  identical header injection.
-- **NICE TO HAVE:** same error message strings, same admin-UI counters.
-- **NOT REQUIRED:** byte-exact HTTP header serialization, identical chunk
-  boundaries, bug-for-bug error reproduction.
-
-## Credits
-
-Inspired by, and designed to interoperate with, Beyond Code's PHP
-implementation of [expose](https://expose.dev), reverse-engineered from
-`exposedev/server` and `exposedev/expose`.
+Pushing a `v*` tag builds the release binaries and publishes the container
+image.
 
 ## License
 
