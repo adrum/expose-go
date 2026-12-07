@@ -256,10 +256,22 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 		return nil, fmt.Errorf("client: send authenticate: %w", err)
 	}
 
-	env, err := conn.ReadEvent(ctx)
-	if err != nil {
-		_ = conn.Close()
-		return nil, fmt.Errorf("client: read authenticate reply: %w", err)
+	// A server may send non-fatal `error` events before its reply, e.g.
+	// custom_subdomain_unauthorized when it ignores the requested subdomain
+	// and assigns a random one (docs/protocol.md §5.1.2). Log and keep reading.
+	var env protocol.Envelope
+	for {
+		env, err = conn.ReadEvent(ctx)
+		if err != nil {
+			_ = conn.Close()
+			return nil, fmt.Errorf("client: read authenticate reply: %w", err)
+		}
+		if env.Event != protocol.EventError {
+			break
+		}
+		var msg protocol.Message
+		_ = protocol.DecodeAs(env, &msg)
+		opts.logf("client: server: %s", msg.Message)
 	}
 	switch env.Event {
 	case protocol.EventAuthenticated:
