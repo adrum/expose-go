@@ -424,7 +424,9 @@ func runShare(args []string) error {
 		go runViteManager(ctx, viteHotPath, base, rw, logger, getAppSub, getMainHost)
 	}
 
-	err = client.RunWithRetry(ctx, base, client.RetryOptions{}, announce)
+	err = client.RunWithRetry(ctx, base, tunnelRetry(logger, "tunnel", func(info protocol.Authenticated) string {
+		return publicSchemeFor(serverURL) + "://" + publicHostOf(info)
+	}), announce)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil // user quit
@@ -524,7 +526,9 @@ func runSharePort(args []string) error {
 		LocalPort:  port,
 		Upstream:   "127.0.0.1:" + strconv.Itoa(port),
 		Logger:     logger,
-	}, client.RetryOptions{}, announce)
+	}, tunnelRetry(logger, "tunnel", func(info protocol.Authenticated) string {
+		return fmt.Sprintf("tcp://%s:%d", publicHostOf(protocol.Authenticated{ServerHost: info.ServerHost}), info.SharedPort)
+	}), announce)
 	if err != nil {
 		if errors.Is(err, context.Canceled) {
 			return nil
@@ -613,6 +617,63 @@ func resolveDomain(flagVal string, serverSet bool, cfg config.Config, spec confi
 // URL: wss:// implies the server fronts public traffic with HTTPS, ws://
 // implies plain HTTP. Used to rewrite Location headers from a local URL
 // to the public tunnel URL with the correct scheme.
+// Reconnect pacing for every tunnel the CLI runs: retry without limit,
+// starting after a second and doubling up to 30s, so a server restart or a
+// network change of any length recovers without the process exiting.
+const (
+	retryInitialBackoff = time.Second
+	retryMaxBackoff     = 30 * time.Second
+)
+
+// tunnelRetry returns the RetryOptions for a tunnel, logging one line per
+// state change through logger as "<label> <state>[: detail]". Wrappers such
+// as Butler read these lines to show tunnel status, so keep their shape:
+//
+//	tunnel connected: https://abc.example.com
+//	tunnel lost: <reason>
+//	tunnel reconnecting in 4s (attempt 3)
+//	tunnel restored: https://abc.example.com
+//	tunnel stopped[: <reason>]
+func tunnelRetry(logger *log.Logger, label string, publicURL func(protocol.Authenticated) string) client.RetryOptions {
+	return client.RetryOptions{
+		MaxRetries: client.RetryForever,
+		Backoff:    retryInitialBackoff,
+		MaxBackoff: retryMaxBackoff,
+		OnState: func(c client.StateChange) {
+			if logger == nil {
+				return
+			}
+			switch c.State {
+			case client.StateConnected, client.StateRestored:
+				logger.Printf("%s %s: %s", label, c.State, publicURL(c.Info))
+			case client.StateLost:
+				logger.Printf("%s lost: %v", label, c.Err)
+			case client.StateReconnecting:
+				logger.Printf("%s reconnecting in %s (attempt %d)", label, c.Delay, c.Attempt)
+			case client.StateStopped:
+				if c.Err != nil {
+					logger.Printf("%s stopped: %v", label, c.Err)
+				} else {
+					logger.Printf("%s stopped", label)
+				}
+			}
+		},
+	}
+}
+
+// publicHostOf is the public host of an authenticated tunnel: its subdomain
+// under the server host, or "<server>" when the server sent no host.
+func publicHostOf(info protocol.Authenticated) string {
+	host := info.ServerHost
+	if host == "" {
+		host = "<server>"
+	}
+	if info.Subdomain == "" {
+		return host
+	}
+	return info.Subdomain + "." + host
+}
+
 func publicSchemeFor(serverURL string) string {
 	if strings.HasPrefix(serverURL, "wss://") || strings.HasPrefix(serverURL, "https://") {
 		return "https"
@@ -867,13 +928,16 @@ var (
 func runViteSession(ctx context.Context, opts client.Options, onConnected func(protocol.Authenticated), logger *log.Logger) {
 	backoff := time.Second
 	for attempt := 0; ; attempt++ {
-		// RetryForever, not the default 3×10s. The main tunnel can afford to
-		// give up — it runs on the foreground goroutine, so its death ends the
-		// process and the supervisor starts a fresh share. Nothing watches this
-		// one: it lives in a goroutine, and when it gave up after ~30s of
-		// network trouble the share carried on with a dead dev tunnel and no
-		// signal beyond one log line.
-		err := client.RunWithRetry(ctx, opts, client.RetryOptions{MaxRetries: client.RetryForever}, onConnected)
+		// tunnelRetry retries forever, as for the main tunnel. That matters
+		// even more here: this tunnel lives in a goroutine nothing watches,
+		// so a give-up would leave the share running with a dead dev tunnel.
+		err := client.RunWithRetry(ctx, opts, tunnelRetry(logger, "vite tunnel", func(info protocol.Authenticated) string {
+			scheme := opts.PublicScheme
+			if scheme == "" {
+				scheme = "https"
+			}
+			return scheme + "://" + publicHostOf(info)
+		}), onConnected)
 		if err == nil || ctx.Err() != nil {
 			return
 		}

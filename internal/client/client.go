@@ -396,57 +396,105 @@ func (s *Session) Run(ctx context.Context) error {
 //
 // MaxRetries is the number of additional connect attempts after a failure.
 // 0 uses the package default (3). A negative value (RetryForever) retries
-// without limit — the give-up check below is guarded on MaxRetries > 0, so a
-// negative never trips it. (This comment previously claimed a negative
-// DISABLED retries, which is the opposite of what the code does. No caller
-// passed one, so the text was simply wrong rather than the behavior.)
+// without limit.
 //
-// Backoff is the constant linear delay between attempts. 0 uses
-// DefaultBackoff. The spec calls for a constant interval; an exponential
-// backoff can be layered on later if the operator base needs it.
+// Backoff is the delay before the first retry. 0 uses DefaultBackoff. When
+// MaxBackoff is greater than Backoff, the delay doubles after each failed
+// attempt up to MaxBackoff; otherwise it stays constant at Backoff.
+//
+// OnState, if non-nil, is told about every change in the tunnel's state, so
+// a caller can print one line per change. When it is nil, RunWithRetry logs
+// lost connections through Options.Logger instead.
 type RetryOptions struct {
 	MaxRetries int
 	Backoff    time.Duration
+	MaxBackoff time.Duration
+	OnState    func(StateChange)
 }
 
 // Package-default reconnect tunables. Matches the PHP client's
-// MAX_CONNECTION_RETRIES = 3 (docs/protocol.md §4.4). The 10 s backoff is a
-// reasonable middle ground for both flapping local servers and remote
-// outages; the CLI can override.
+// MAX_CONNECTION_RETRIES = 3 (docs/protocol.md §4.4).
 const (
 	DefaultMaxRetries = 3
 	DefaultBackoff    = 10 * time.Second
 
-	// RetryForever reconnects without a cap. For a tunnel nothing is
-	// watching — the Vite dev-server tunnel, which no supervisor restarts
-	// because its death doesn't end the process — giving up is worse than
-	// retrying: the public host keeps being referenced by already-served
-	// HTML long after the session is gone.
+	// RetryForever reconnects without a cap.
 	RetryForever = -1
+
+	// stableSession is how long a session has to stay up before a later
+	// drop restarts the backoff from Backoff. A server that accepts and
+	// then immediately drops the client keeps backing off instead of being
+	// redialled at the shortest interval forever.
+	stableSession = 30 * time.Second
 )
+
+// State is a tunnel lifecycle state reported through RetryOptions.OnState.
+type State string
+
+const (
+	// StateConnected: the first successful connect.
+	StateConnected State = "connected"
+	// StateLost: an established session dropped, or a connect attempt failed.
+	StateLost State = "lost"
+	// StateReconnecting: waiting Delay before attempt number Attempt.
+	StateReconnecting State = "reconnecting"
+	// StateRestored: connected again after a loss.
+	StateRestored State = "restored"
+	// StateStopped: RunWithRetry is returning. Err is nil on a clean
+	// shutdown (ctx cancelled).
+	StateStopped State = "stopped"
+)
+
+// StateChange describes one tunnel state transition.
+type StateChange struct {
+	State   State
+	Info    protocol.Authenticated // set for StateConnected and StateRestored
+	Err     error                  // why: set for StateLost and StateStopped (nil on clean shutdown)
+	Delay   time.Duration          // set for StateReconnecting
+	Attempt int                    // set for StateReconnecting
+}
 
 // RunWithRetry orchestrates the full client lifecycle with reconnects.
 // onConnected, if non-nil, fires after every successful authenticate so
 // the CLI can print the public URL on each (re)connect.
 //
+// After the first successful connect, an HTTP tunnel asks for the same
+// subdomain again on every reconnect and presents the previous session's
+// client_id, so the server can hand the name back even while it still holds
+// it for the dead session. A subdomainTaken refusal on a reconnect is
+// retried rather than fatal: a server without that takeover drops the stale
+// session after its keepalive misses, and the name frees up.
+//
 // The loop terminates with:
 //   - ctx.Err() if the caller cancels.
 //   - *FatalError if the server sent a do-not-retry event
-//     (authenticationFailed, subdomainTaken, closeWithoutReconnect).
+//     (authenticationFailed, subdomainTaken on the first connect,
+//     closeWithoutReconnect).
 //   - the last transient error wrapped with a "gave up after N retries"
 //     prefix if MaxRetries is exhausted.
-//
-// A successful (re)connect resets the retry counter, so a tunnel that
-// flaps every hour does not run out of retries.
-func RunWithRetry(ctx context.Context, opts Options, retry RetryOptions, onConnected func(protocol.Authenticated)) error {
+func RunWithRetry(ctx context.Context, opts Options, retry RetryOptions, onConnected func(protocol.Authenticated)) (err error) {
 	if retry.MaxRetries == 0 {
 		retry.MaxRetries = DefaultMaxRetries
 	}
 	if retry.Backoff == 0 {
 		retry.Backoff = DefaultBackoff
 	}
+	report := func(c StateChange) {
+		if retry.OnState != nil {
+			retry.OnState(c)
+		}
+	}
+	defer func() {
+		stopErr := err
+		if ctx.Err() != nil && errors.Is(err, ctx.Err()) {
+			stopErr = nil
+		}
+		report(StateChange{State: StateStopped, Err: stopErr})
+	}()
 
 	attempt := 0
+	delay := retry.Backoff
+	connectedBefore := false
 	var lastErr error
 
 	for {
@@ -456,19 +504,31 @@ func RunWithRetry(ctx context.Context, opts Options, retry RetryOptions, onConne
 
 		sess, err := Connect(ctx, opts)
 		if err != nil {
-			var fatal *FatalError
-			if errors.As(err, &fatal) {
-				return err
-			}
 			if ctx.Err() != nil {
 				return ctx.Err()
 			}
+			var fatal *FatalError
+			if errors.As(err, &fatal) && !(connectedBefore && fatal.Event == protocol.EventSubdomainTaken) {
+				return err
+			}
 			lastErr = err
 		} else {
-			attempt = 0
-			if onConnected != nil {
-				onConnected(sess.Info())
+			info := sess.Info()
+			if connectedBefore {
+				report(StateChange{State: StateRestored, Info: info})
+			} else {
+				report(StateChange{State: StateConnected, Info: info})
 			}
+			connectedBefore = true
+			attempt = 0
+			if opts.TunnelType != protocol.TunnelTCP && info.Subdomain != "" {
+				opts.Subdomain = info.Subdomain
+				opts.PreviousClientID = info.ClientID
+			}
+			if onConnected != nil {
+				onConnected(info)
+			}
+			started := time.Now()
 			runErr := sess.Run(ctx)
 			_ = sess.Close()
 
@@ -485,16 +545,33 @@ func RunWithRetry(ctx context.Context, opts Options, retry RetryOptions, onConne
 				runErr = ErrPeerClosed
 			}
 			lastErr = runErr
+			if time.Since(started) >= stableSession {
+				delay = retry.Backoff
+			}
 		}
 
 		attempt++
 		if retry.MaxRetries > 0 && attempt > retry.MaxRetries {
 			return fmt.Errorf("client: gave up after %d retries: %w", retry.MaxRetries, lastErr)
 		}
-		opts.logf("client: connection lost (%v); retrying in %s (attempt %d/%d)",
-			lastErr, retry.Backoff, attempt, retry.MaxRetries)
-		if err := waitBackoff(ctx, retry.Backoff); err != nil {
+		if retry.OnState != nil {
+			report(StateChange{State: StateLost, Err: lastErr})
+			report(StateChange{State: StateReconnecting, Delay: delay, Attempt: attempt})
+		} else if retry.MaxRetries > 0 {
+			opts.logf("client: connection lost (%v); retrying in %s (attempt %d/%d)",
+				lastErr, delay, attempt, retry.MaxRetries)
+		} else {
+			opts.logf("client: connection lost (%v); retrying in %s (attempt %d)",
+				lastErr, delay, attempt)
+		}
+		if err := waitBackoff(ctx, delay); err != nil {
 			return err
+		}
+		if retry.MaxBackoff > retry.Backoff {
+			delay *= 2
+			if delay > retry.MaxBackoff {
+				delay = retry.MaxBackoff
+			}
 		}
 	}
 }
