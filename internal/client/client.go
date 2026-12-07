@@ -77,6 +77,11 @@ type Options struct {
 	// Subdomain optionally requests a specific subdomain.
 	Subdomain string
 
+	// PreviousClientID is the client_id of this client's previous session.
+	// RunWithRetry sets it on reconnect so the server can hand Subdomain back
+	// to us even while it still holds it for that (now dead) session.
+	PreviousClientID string
+
 	// ServerHost optionally requests a custom server_host (Pro whitelabel).
 	ServerHost string
 
@@ -245,10 +250,11 @@ func Connect(ctx context.Context, opts Options) (*Session, error) {
 		}
 	} else {
 		authPayload = protocol.AuthenticateHTTP{
-			Type:       protocol.TunnelHTTP,
-			Host:       opts.Upstream,
-			Subdomain:  opts.Subdomain,
-			ServerHost: opts.ServerHost,
+			Type:             protocol.TunnelHTTP,
+			Host:             opts.Upstream,
+			Subdomain:        opts.Subdomain,
+			ServerHost:       opts.ServerHost,
+			PreviousClientID: opts.PreviousClientID,
 		}
 	}
 	if err := conn.SendEvent(ctx, protocol.EventAuthenticate, authPayload); err != nil {

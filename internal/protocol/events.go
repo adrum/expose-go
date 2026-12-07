@@ -49,6 +49,10 @@ type AuthenticateHTTP struct {
 	Host       string `json:"host"`
 	Subdomain  string `json:"subdomain,omitempty"`
 	ServerHost string `json:"server_host,omitempty"`
+	// PreviousClientID is the client_id the server gave this client's
+	// previous session. A Go server lets it reclaim Subdomain from that
+	// session at once; other servers ignore the field.
+	PreviousClientID string `json:"previous_client_id,omitempty"`
 }
 
 // AuthenticateTCP is the data payload for a TCP-port-share authenticate event.

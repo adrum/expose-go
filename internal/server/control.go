@@ -311,9 +311,12 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 	}
 
 	// Custom-subdomain authorization (§5.1.2). The PHP server emits a
-	// non-fatal `error` event then proceeds with a random subdomain.
+	// non-fatal `error` event then proceeds with a random subdomain. A name in
+	// the server's own random format is allowed without the permission: it is
+	// what a reconnecting client asks for to keep the URL it was given, and
+	// such a name carries no more value than any other random one.
 	subdomain := req.Subdomain
-	if subdomain != "" && !user.CanSpecifySubdomains {
+	if subdomain != "" && !user.CanSpecifySubdomains && !isGeneratedSubdomain(subdomain) {
 		_ = conn.SendEvent(ctx, protocol.EventError, protocol.Message{Message: "custom_subdomain_unauthorized"})
 		subdomain = ""
 	}
@@ -350,8 +353,13 @@ func runHTTPSession(ctx context.Context, conn *protocol.Conn, env protocol.Envel
 		// holder is the same signed-in user and no longer answers a ping,
 		// this connection takes over. A holder that answers keeps it, so two
 		// live clients asking for one subdomain never trade it back and forth.
+		//
+		// A client that presents the client_id of the session holding the
+		// subdomain is reconnecting from it, so that session is dead from
+		// the client's side: take over at once, without waiting on a ping.
+		// The client_id is random and only ever sent to its own client.
 		old := opts.Registry.LookupSite(subdomain)
-		if old == nil || !staleSessionOf(ctx, old, user) || !opts.Registry.ReplaceSite(old, site) {
+		if old == nil || !(ownSessionOf(old, user, req.PreviousClientID) || staleSessionOf(ctx, old, user)) || !opts.Registry.ReplaceSite(old, site) {
 			_ = conn.SendEvent(ctx, protocol.EventSubdomainTaken, protocol.Message{
 				Message: fmt.Sprintf("subdomain %q is already in use", subdomain),
 			})
@@ -584,6 +592,31 @@ func newClientID() (string, error) {
 		return "", err
 	}
 	return hex.EncodeToString(b[:]), nil
+}
+
+// generatedSubdomainLen is the length of a randomSubdomain name: 6 random
+// bytes, hex-encoded.
+const generatedSubdomainLen = 12
+
+// isGeneratedSubdomain reports whether s has the shape randomSubdomain
+// produces (12 lowercase hex characters).
+func isGeneratedSubdomain(s string) bool {
+	if len(s) != generatedSubdomainLen {
+		return false
+	}
+	for _, c := range s {
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+// ownSessionOf reports whether site is the previous session of a client
+// reconnecting as user with previousClientID.
+func ownSessionOf(site *Site, user *User, previousClientID string) bool {
+	return previousClientID != "" && user != nil &&
+		site.ClientID == previousClientID && site.UserID == user.ID
 }
 
 func randomSubdomain() (string, error) {
